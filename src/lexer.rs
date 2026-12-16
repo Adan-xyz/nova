@@ -14,21 +14,44 @@ const OPS: &[&str] = &[
     "+", "-", "*", "/", "%", "=", "<", ">", "!", "(", ")", "{", "}", "[", "]", ",", ";", ".", ":",
 ];
 
-pub fn lex(src: &str) -> Result<Vec<Token>, String> {
-    lex_lines(src).map(|(tokens, _)| tokens)
+// How a token is named in error messages
+impl std::fmt::Display for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Token::Number(n) => write!(f, "number {n}"),
+            Token::Str(s) => write!(f, "string \"{s}\""),
+            Token::Ident(name) => write!(f, "name '{name}'"),
+            Token::Op(op) => write!(f, "'{op}'"),
+            Token::Eof => write!(f, "end of file"),
+            keyword => write!(f, "'{}'", format!("{keyword:?}").to_lowercase()),
+        }
+    }
 }
 
-// Also returns the line number of every token
+pub fn lex(src: &str) -> Result<Vec<Token>, String> {
+    lex_positions(src).map(|(tokens, _, _)| tokens)
+}
+
+#[cfg(test)]
 pub fn lex_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
+    lex_positions(src).map(|(tokens, lines, _)| (tokens, lines))
+}
+
+// Also returns the line and column of every token
+pub fn lex_positions(src: &str) -> Result<(Vec<Token>, Vec<usize>, Vec<usize>), String> {
     let c: Vec<char> = src.chars().collect();
     let (mut i, mut line) = (0, 1);
     let mut out = Vec::new();
     let mut lines = Vec::new();
+    let mut cols = Vec::new();
+    let (mut col, mut line_start) = (1, 0);
     'main: while i < c.len() {
         lines.resize(out.len(), line);
+        cols.resize(out.len(), col);
+        col = i - line_start + 1;
         let ch = c[i];
         if ch.is_whitespace() {
-            if ch == '\n' { line += 1; }
+            if ch == '\n' { line += 1; line_start = i + 1; }
             i += 1;
         } else if ch == '/' && c.get(i + 1) == Some(&'/') {
             while i < c.len() && c[i] != '\n' { i += 1; }
@@ -76,12 +99,14 @@ pub fn lex_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
                     continue 'main;
                 }
             }
-            return Err(format!("line {line}: unexpected character '{ch}'"));
+            return Err(format!("line {line}:{col}: unexpected character '{ch}'"));
         }
     }
+    cols.resize(out.len(), col);
     out.push(Token::Eof);
     lines.resize(out.len(), line);
-    Ok((out, lines))
+    cols.push(i - line_start + 1);
+    Ok((out, lines, cols))
 }
 
 #[cfg(test)]

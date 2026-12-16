@@ -1,4 +1,2 @@
-let prices = [15, 40, 8, 25];
-let big = prices.filter(p => p > 10);
-print(big.map(p => p * 2));
-big.forEach((p, i) => print(i, p));
+let x = 10;
+let y = (x + 2;

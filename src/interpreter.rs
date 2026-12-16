@@ -755,6 +755,12 @@ mod tests {
     }
 
     #[test]
+    fn error_columns() {
+        let e = crate::parser::compile("let a = 1;\nlet = 2;").unwrap_err();
+        assert_eq!(e, "line 2:5: expected a name, found '='");
+    }
+
+    #[test]
     fn errors() {
         assert!(run("y;").is_err());
         assert!(run("const c = 1; c = 2;").is_err());

@@ -1,4 +1,4 @@
-use crate::lexer::{lex_lines, Token};
+use crate::lexer::{lex_positions, Token};
 use std::rc::Rc;
 
 #[derive(Debug, PartialEq)]
@@ -86,7 +86,7 @@ impl<'a> Parser<'a> {
     fn expect(&mut self, op: &str) -> Result<(), String> {
         match self.next() {
             Token::Op(o) if *o == op => Ok(()),
-            t => Err(format!("expected '{op}', found {t:?}")),
+            t => Err(format!("expected '{op}', found {t}")),
         }
     }
 
@@ -101,14 +101,14 @@ impl<'a> Parser<'a> {
     fn name(&mut self) -> Result<String, String> {
         match self.next() {
             Token::Ident(n) => Ok(n.clone()),
-            t => Err(format!("expected a name, found {t:?}")),
+            t => Err(format!("expected a name, found {t}")),
         }
     }
 
     fn property(&mut self) -> Result<(String, Expr), String> {
         let key = match self.next() {
             Token::Ident(k) | Token::Str(k) => k.clone(),
-            t => return Err(format!("expected a property name, found {t:?}")),
+            t => return Err(format!("expected a property name, found {t}")),
         };
         self.expect(":")?;
         Ok((key, self.expression()?))
@@ -197,7 +197,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 match self.next() {
                     Token::Str(path) => Stmt::Import(path.clone()),
-                    t => return Err(format!("expected a file name string, found {t:?}")),
+                    t => return Err(format!("expected a file name string, found {t}")),
                 }
             }
             Token::Throw => {
@@ -399,20 +399,21 @@ impl<'a> Parser<'a> {
             Token::False => Expr::Bool(false),
             Token::Null => Expr::Null,
             Token::Ident(n) => Expr::Var(n.clone()),
-            t => return Err(format!("unexpected {t:?}")),
+            t => return Err(format!("unexpected {t}")),
         })
     }
 }
 
 // Lex and parse; the final ';' is optional
 pub fn compile(src: &str) -> Result<Vec<Stmt>, String> {
-    let (mut tokens, mut lines) = lex_lines(src)?;
+    let (mut tokens, mut lines, mut cols) = lex_positions(src)?;
     let end = tokens.len() - 1; // position of Eof
     if end > 0 && tokens[end - 1] != Token::Op(";") {
         tokens.insert(end, Token::Op(";"));
         lines.insert(end, lines[end - 1]);
+        cols.insert(end, cols[end - 1] + 1);
     }
-    parse_lines(&tokens, &lines)
+    parse_positions(&tokens, &lines, &cols)
 }
 
 #[cfg(test)]
@@ -420,7 +421,12 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>, String> {
     parse_lines(tokens, &[])
 }
 
+#[cfg(test)]
 pub fn parse_lines(tokens: &[Token], lines: &[usize]) -> Result<Vec<Stmt>, String> {
+    parse_positions(tokens, lines, &[])
+}
+
+fn parse_positions(tokens: &[Token], lines: &[usize], cols: &[usize]) -> Result<Vec<Stmt>, String> {
     let mut p = Parser { tokens, lines, pos: 0 };
     let mut out = Vec::new();
     loop {
@@ -433,7 +439,10 @@ pub fn parse_lines(tokens: &[Token], lines: &[usize]) -> Result<Vec<Stmt>, Strin
             Err(e) => {
                 let at = p.pos.saturating_sub(1);
                 return Err(match lines.get(at).or(lines.last()) {
-                    Some(line) => format!("line {line}: {e}"),
+                    Some(line) => match cols.get(at).or(cols.last()) {
+                        Some(col) => format!("line {line}:{col}: {e}"),
+                        None => format!("line {line}: {e}"),
+                    },
                     None => e,
                 });
             }
