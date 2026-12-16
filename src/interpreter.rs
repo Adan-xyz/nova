@@ -323,6 +323,10 @@ impl Interpreter {
                         Err(other) => return Err(other),
                     }
                     if let Some(step) = step {
+                        // like JS `let`: closures keep this iteration's variables
+                        let vars = self.env.vars.borrow().clone();
+                        let parent = self.env.parent.clone();
+                        self.env = Rc::new(Scope { vars: RefCell::new(vars), parent });
                         self.eval(step)?;
                     }
                 }
@@ -427,6 +431,32 @@ impl Interpreter {
                     }
                 }
             },
+            Expr::Ternary(cond, then, other) => {
+                if truthy(&self.eval(cond)?) {
+                    self.eval(then)?
+                } else {
+                    self.eval(other)?
+                }
+            }
+            Expr::Update(target, op, prefix) => {
+                let (old, new) = match &**target {
+                    Expr::Var(name) => {
+                        let old = self.env.get(name).ok_or(format!("'{name}' is not defined"))?;
+                        let new = step_number(op, &old)?;
+                        self.env.assign(name, new.clone())?;
+                        (old, new)
+                    }
+                    Expr::Index(object, index) => {
+                        let (object, key) = (self.eval(object)?, self.eval(index)?);
+                        let old = get(&object, &key)?;
+                        let new = step_number(op, &old)?;
+                        set(&object, &key, new.clone())?;
+                        (old, new)
+                    }
+                    _ => return Err("invalid '++' or '--' target".into()),
+                };
+                if *prefix { new } else { old }
+            }
             Expr::Unary(op, e) => match (*op, self.eval(e)?) {
                 ("!", v) => Bool(!truthy(&v)),
                 ("-", Number(n)) => Number(-n),
@@ -443,6 +473,13 @@ impl Interpreter {
         })
     }
 
+}
+
+fn step_number(op: &str, value: &Value) -> Result<Value, String> {
+    match value {
+        Value::Number(n) => Ok(Value::Number(if op == "+" { n + 1.0 } else { n - 1.0 })),
+        other => Err(format!("cannot apply '{op}{op}' to {other}")),
+    }
 }
 
 fn position(key: &Value, len: usize) -> Result<usize, String> {
@@ -667,6 +704,15 @@ mod tests {
         let src = "function f() { try { return num(\"x\"); } catch (e) { return 7; } } f();";
         assert_eq!(number(src), 7.0);
         assert!(run("throw 1;").is_err());
+    }
+
+    #[test]
+    fn operators_and_loop_closures() {
+        assert_eq!(number("let i = 5; let a = i++; let b = ++i; a * 100 + b * 10 + i;"), 577.0);
+        assert_eq!(number("let o = {n: 2}; o.n *= 6; o.n /= 4; o.n--; o.n > 1 ? 10 : o.n;"), 10.0);
+        let src = "let f = []; for (let i = 0; i < 3; i++) { function g() { return i; } f.push(g); }
+                   f[0]() * 100 + f[1]() * 10 + f[2]();";
+        assert_eq!(number(src), 12.0);
     }
 
     #[test]

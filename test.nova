@@ -1,11 +1,11 @@
-function divide(a, b) {
-  if (b == 0) throw "tidak bisa dibagi nol";
-  return a / b;
+let n = 10;
+n *= 3;
+n /= 2;
+n++;
+print(n, n > 10 ? "besar" : "kecil");
+let funcs = [];
+for (let i = 0; i < 3; i++) {
+  function get() { return i; }
+  funcs.push(get);
 }
-try {
-  print(divide(10, 2));
-  print(divide(1, 0));
-} catch (e) {
-  print("error:", e);
-}
-try { num("abc"); } catch (e) { print(e); }
+print(funcs[0](), funcs[1](), funcs[2]());

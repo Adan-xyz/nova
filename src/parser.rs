@@ -18,6 +18,9 @@ pub enum Expr {
     SetIndex(Box<Expr>, Box<Expr>, Option<&'static str>, Box<Expr>),
     Member(Box<Expr>, String),
     Object(Vec<(String, Expr)>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    // ++ / -- : target, "+" or "-", true if written before the target
+    Update(Box<Expr>, &'static str, bool),
 }
 
 #[derive(Debug, PartialEq)]
@@ -43,6 +46,16 @@ struct Parser<'a> {
     tokens: &'a [Token],
     lines: &'a [usize],
     pos: usize,
+}
+
+fn update(target: Expr, op: &str, prefix: bool) -> Result<Expr, String> {
+    let math = if op == "++" { "+" } else { "-" };
+    let target = match target {
+        Expr::Member(object, key) => Expr::Index(object, Box::new(Expr::Str(key))),
+        t @ (Expr::Var(_) | Expr::Index(..)) => t,
+        _ => return Err(format!("cannot apply '{op}' to that")),
+    };
+    Ok(Expr::Update(Box::new(target), math, prefix))
 }
 
 fn precedence(op: &str) -> Option<u8> {
@@ -241,7 +254,14 @@ impl<'a> Parser<'a> {
     fn expression(&mut self) -> Result<Expr, String> {
         let left = self.binary(1)?;
         let op = match self.peek() {
-            Token::Op(op @ ("=" | "+=" | "-=")) => *op,
+            Token::Op("?") => {
+                self.pos += 1;
+                let then = self.expression()?;
+                self.expect(":")?;
+                let other = self.expression()?;
+                return Ok(Expr::Ternary(Box::new(left), Box::new(then), Box::new(other)));
+            }
+            Token::Op(op @ ("=" | "+=" | "-=" | "*=" | "/=")) => *op,
             _ => return Ok(left),
         };
         self.pos += 1;
@@ -256,6 +276,8 @@ impl<'a> Parser<'a> {
                 let math = match op {
                     "+=" => Some("+"),
                     "-=" => Some("-"),
+                    "*=" => Some("*"),
+                    "/=" => Some("/"),
                     _ => None,
                 };
                 let value = self.expression()?;
@@ -265,7 +287,12 @@ impl<'a> Parser<'a> {
         };
         let mut value = self.expression()?;
         if op != "=" {
-            let math = if op == "+=" { "+" } else { "-" };
+            let math = match op {
+                "+=" => "+",
+                "-=" => "-",
+                "*=" => "*",
+                _ => "/",
+            };
             value = Expr::Binary(Box::new(Expr::Var(name.clone())), math, Box::new(value));
         }
         Ok(Expr::Assign(name, Box::new(value)))
@@ -291,6 +318,11 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(Expr::Unary(*op, Box::new(self.unary()?)));
         }
+        if let Token::Op(op @ ("++" | "--")) = self.peek() {
+            self.pos += 1;
+            let target = self.unary()?;
+            return update(target, op, true);
+        }
         let mut e = self.primary()?;
         loop {
             if self.eat("(") {
@@ -301,6 +333,9 @@ impl<'a> Parser<'a> {
                 e = Expr::Index(Box::new(e), Box::new(index));
             } else if self.eat(".") {
                 e = Expr::Member(Box::new(e), self.name()?);
+            } else if let Token::Op(op @ ("++" | "--")) = self.peek() {
+                self.pos += 1;
+                return update(e, op, false);
             } else {
                 return Ok(e);
             }

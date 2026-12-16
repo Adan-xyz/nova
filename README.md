@@ -33,6 +33,7 @@ for (let i = 0; i < 10; i += 1) {
 
 - Tipe: number, string, boolean, `null`, array, object, function
 - Variabel: `let`, `const`
+- Operator: aritmetika, perbandingan, logika, `+=` `-=` `*=` `/=`, `++` `--`, ternary `?:`
 - Kontrol: `if`/`else`, `while`, `for`, `break`, `continue`
 - Fungsi: rekursi dan closure
 - Error: `throw`, `try`/`catch`
@@ -47,7 +48,6 @@ for (let i = 0; i < 10; i += 1) {
 - Indeks array di luar batas menghasilkan error.
 - Nilai yang di-`throw` diterima `catch` sebagai string; `finally` belum ada.
 - Isi file yang di-`import` masuk ke scope global.
-- Operator `*=`, `/=`, `++`, `--`, dan ternary `?:` belum ada.
 
 ## Struktur
 
