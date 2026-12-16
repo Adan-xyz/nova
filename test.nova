@@ -1,0 +1,11 @@
+function divide(a, b) {
+  if (b == 0) throw "tidak bisa dibagi nol";
+  return a / b;
+}
+try {
+  print(divide(10, 2));
+  print(divide(1, 0));
+} catch (e) {
+  print("error:", e);
+}
+try { num("abc"); } catch (e) { print(e); }

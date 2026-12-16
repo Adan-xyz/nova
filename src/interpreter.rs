@@ -1,0 +1,680 @@
+use crate::parser::{compile, Expr, Stmt};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fmt,
+    io::Write,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+const MAX_DEPTH: usize = 500;
+
+#[derive(Clone)]
+pub enum Value {
+    Number(f64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Builtin(&'static str),
+    Object(Object),
+    Function(Rc<Function>),
+    Array(Array),
+    // a method bound to its receiver
+    Method(Box<Value>, &'static str),
+}
+
+type Array = Rc<RefCell<Vec<Value>>>;
+// a Vec keeps properties in insertion order
+type Object = Rc<RefCell<Vec<(String, Value)>>>;
+
+pub struct Function {
+    name: String,
+    params: Vec<String>,
+    body: Rc<Vec<Stmt>>,
+    env: Env,
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        use Value::*;
+        match (self, other) {
+            (Number(a), Number(b)) => a == b,
+            (Str(a), Str(b)) => a == b,
+            (Bool(a), Bool(b)) => a == b,
+            (Null, Null) => true,
+            (Builtin(a), Builtin(b)) => a == b,
+            (Object(a), Object(b)) => Rc::ptr_eq(a, b),
+            (Function(a), Function(b)) => Rc::ptr_eq(a, b),
+            (Array(a), Array(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Value {
+    // depth limit: an array may contain itself
+    fn show(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        match self {
+            Value::Array(_) if depth > 5 => write!(f, "[...]"),
+            Value::Array(items) => {
+                write!(f, "[")?;
+                for (i, v) in items.borrow().iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    v.show(f, depth + 1)?;
+                }
+                write!(f, "]")
+            }
+            Value::Method(_, name) => write!(f, "[function {name}]"),
+            Value::Number(n) => write!(f, "{n}"),
+            Value::Str(s) => write!(f, "{s}"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Null => write!(f, "null"),
+            Value::Builtin(name) => write!(f, "[function {name}]"),
+            Value::Object(_) if depth > 5 => write!(f, "{{...}}"),
+            Value::Object(props) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in props.borrow().iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: ")?;
+                    v.show(f, depth + 1)?;
+                }
+                write!(f, "}}")
+            }
+            Value::Function(func) => write!(f, "[function {}]", func.name),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.show(f, 0)
+    }
+}
+
+// Manual: deriving would recurse forever through closures.
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => *n != 0.0 && !n.is_nan(),
+        Value::Str(s) => !s.is_empty(),
+        Value::Bool(b) => *b,
+        Value::Null => false,
+        Value::Builtin(_) | Value::Object(_) | Value::Function(_) | Value::Array(_) | Value::Method(..) => true,
+    }
+}
+
+type Env = Rc<Scope>;
+
+pub struct Scope {
+    // the bool marks a const
+    vars: RefCell<HashMap<String, (Value, bool)>>,
+    parent: Option<Env>,
+}
+
+impl Scope {
+    fn child(parent: Option<Env>) -> Env {
+        Rc::new(Scope { vars: RefCell::new(HashMap::new()), parent })
+    }
+
+    fn get(&self, name: &str) -> Option<Value> {
+        match self.vars.borrow().get(name) {
+            Some((v, _)) => Some(v.clone()),
+            None => self.parent.as_ref()?.get(name),
+        }
+    }
+
+    fn assign(&self, name: &str, value: Value) -> Result<(), String> {
+        if let Some(slot) = self.vars.borrow_mut().get_mut(name) {
+            if slot.1 {
+                return Err(format!("cannot assign to const '{name}'"));
+            }
+            slot.0 = value;
+            return Ok(());
+        }
+        match &self.parent {
+            Some(p) => p.assign(name, value),
+            None => Err(format!("'{name}' is not defined")),
+        }
+    }
+
+    fn declare(&self, name: &str, value: Value, constant: bool) -> Result<(), String> {
+        let mut vars = self.vars.borrow_mut();
+        if vars.contains_key(name) {
+            return Err(format!("'{name}' is already declared"));
+        }
+        vars.insert(name.to_string(), (value, constant));
+        Ok(())
+    }
+}
+
+// Why execution stopped early
+enum Signal {
+    Return(Value),
+    Break,
+    Continue,
+    Error(String),
+}
+
+impl From<String> for Signal {
+    fn from(e: String) -> Self {
+        Signal::Error(e)
+    }
+}
+
+pub struct Interpreter {
+    env: Env,
+    depth: usize,
+    globals: Env,
+    // folder that relative imports start from
+    base: PathBuf,
+    imported: HashSet<PathBuf>,
+}
+
+impl Default for Interpreter {
+    fn default() -> Self {
+        let builtins = Scope::child(None);
+        for name in ["print", "input", "num", "readFile", "writeFile"] {
+            builtins.vars.borrow_mut().insert(name.into(), (Value::Builtin(name), true));
+        }
+        let globals = Scope::child(Some(builtins));
+        Interpreter {
+            env: globals.clone(),
+            depth: 0,
+            globals,
+            base: PathBuf::new(),
+            imported: HashSet::new(),
+        }
+    }
+}
+
+impl Interpreter {
+    /// Returns the value of the last statement if it was an expression.
+    pub fn run(&mut self, program: &[Stmt]) -> Result<Option<Value>, String> {
+        match self.block(program) {
+            Ok(v) => Ok(v),
+            Err(Signal::Error(e)) => Err(e),
+            Err(Signal::Return(_)) => Err("'return' outside a function".into()),
+            Err(Signal::Break | Signal::Continue) => Err("'break'/'continue' outside a loop".into()),
+        }
+    }
+
+    /// Runs a file in the global scope, once. Also used by `import`.
+    pub fn load(&mut self, path: &Path) -> Result<Option<Value>, String> {
+        let name = path.display();
+        let full = self.base.join(path).canonicalize().map_err(|e| format!("{name}: {e}"))?;
+        if !self.imported.insert(full.clone()) {
+            return Ok(None);
+        }
+        let folder = full.parent().map(Path::to_path_buf).unwrap_or_default();
+        let base = std::mem::replace(&mut self.base, folder);
+        let env = std::mem::replace(&mut self.env, self.globals.clone());
+        let result = std::fs::read_to_string(&full)
+            .map_err(|e| e.to_string())
+            .and_then(|src| compile(&src))
+            .and_then(|program| self.run(&program));
+        self.base = base;
+        self.env = env;
+        if result.is_err() {
+            self.imported.remove(&full); // allow a retry in the REPL
+        }
+        result.map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn block(&mut self, body: &[Stmt]) -> Result<Option<Value>, Signal> {
+        let mut last = None;
+        for stmt in body {
+            last = self.exec(stmt)?;
+        }
+        Ok(last)
+    }
+
+    // Runs body in `env`, then restores the previous scope, even on error.
+    fn within(&mut self, env: Env, body: &[Stmt]) -> Result<(), Signal> {
+        let previous = std::mem::replace(&mut self.env, env);
+        let result = self.block(body);
+        self.env = previous;
+        result.map(|_| ())
+    }
+
+    fn scoped(&mut self, stmt: &Stmt) -> Result<(), Signal> {
+        let env = Scope::child(Some(self.env.clone()));
+        self.within(env, std::slice::from_ref(stmt))
+    }
+
+    fn exec(&mut self, stmt: &Stmt) -> Result<Option<Value>, Signal> {
+        match stmt {
+            Stmt::Expr(e) => return Ok(Some(self.eval(e)?)),
+            Stmt::At(line, inner) => {
+                return match self.exec(inner) {
+                    Err(Signal::Error(e)) if !e.starts_with("line ") => {
+                        Err(Signal::Error(format!("line {line}: {e}")))
+                    }
+                    other => other,
+                };
+            }
+            Stmt::Let { name, value, constant } => {
+                let v = self.eval(value)?;
+                self.env.declare(name, v, *constant)?;
+            }
+            Stmt::Function { name, params, body } => {
+                let func = Function {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body: body.clone(),
+                    env: self.env.clone(),
+                };
+                self.env.declare(name, Value::Function(Rc::new(func)), false)?;
+            }
+            Stmt::Return(e) => {
+                let v = match e {
+                    Some(e) => self.eval(e)?,
+                    None => Value::Null,
+                };
+                return Err(Signal::Return(v));
+            }
+            Stmt::Block(body) => {
+                let env = Scope::child(Some(self.env.clone()));
+                self.within(env, body)?;
+            }
+            Stmt::If(cond, then, other) => {
+                if truthy(&self.eval(cond)?) {
+                    self.scoped(then)?;
+                } else if let Some(other) = other {
+                    self.scoped(other)?;
+                }
+            }
+            Stmt::Import(path) => {
+                self.load(Path::new(path))?;
+            }
+            Stmt::Throw(e) => return Err(Signal::Error(self.eval(e)?.to_string())),
+            Stmt::Try(body, name, handler) => {
+                let env = Scope::child(Some(self.env.clone()));
+                match self.within(env, body) {
+                    Err(Signal::Error(e)) => {
+                        // the caught message has no "line N: " prefix
+                        let message = e
+                            .strip_prefix("line ")
+                            .and_then(|rest| rest.split_once(": "))
+                            .map_or(e.as_str(), |(_, m)| m);
+                        let env = Scope::child(Some(self.env.clone()));
+                        env.declare(name, Value::Str(message.to_string()), false)?;
+                        self.within(env, handler)?;
+                    }
+                    other => other?,
+                }
+            }
+            Stmt::Break => return Err(Signal::Break),
+            Stmt::Continue => return Err(Signal::Continue),
+            Stmt::While(cond, body, step) => {
+                while truthy(&self.eval(cond)?) {
+                    match self.scoped(body) {
+                        Ok(()) | Err(Signal::Continue) => {}
+                        Err(Signal::Break) => break,
+                        Err(other) => return Err(other),
+                    }
+                    if let Some(step) = step {
+                        self.eval(step)?;
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn call(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, String> {
+        let func = match callee {
+            Value::Builtin(name) => return builtin(name, args),
+            Value::Function(f) => f,
+            Value::Method(receiver, name) => return method(*receiver, name, args),
+            other => return Err(format!("'{other}' is not a function")),
+        };
+        if args.len() != func.params.len() {
+            return Err(format!(
+                "{} expects {} argument(s), got {}",
+                func.name,
+                func.params.len(),
+                args.len()
+            ));
+        }
+        if self.depth >= MAX_DEPTH {
+            return Err("maximum recursion depth exceeded".into());
+        }
+        let env = Scope::child(Some(func.env.clone()));
+        for (p, a) in func.params.iter().zip(args) {
+            env.declare(p, a, false)?;
+        }
+        self.depth += 1;
+        let result = self.within(env, &func.body);
+        self.depth -= 1;
+        match result {
+            Ok(()) => Ok(Value::Null),
+            Err(Signal::Return(v)) => Ok(v),
+            Err(Signal::Error(e)) => Err(e),
+            Err(Signal::Break | Signal::Continue) => Err("'break'/'continue' outside a loop".into()),
+        }
+    }
+
+    fn eval(&mut self, expr: &Expr) -> Result<Value, String> {
+        use Value::{Bool, Number, Str};
+        Ok(match expr {
+            Expr::Number(n) => Number(*n),
+            Expr::Str(s) => Str(s.clone()),
+            Expr::Bool(b) => Bool(*b),
+            Expr::Null => Value::Null,
+            Expr::Var(n) => self.env.get(n).ok_or(format!("'{n}' is not defined"))?,
+            Expr::Assign(name, value) => {
+                let v = self.eval(value)?;
+                self.env.assign(name, v.clone())?;
+                v
+            }
+            Expr::Call(callee, args) => {
+                let callee = self.eval(callee)?;
+                let mut values = Vec::new();
+                for a in args {
+                    values.push(self.eval(a)?);
+                }
+                self.call(callee, values)?
+            }
+            Expr::Array(items) => {
+                let mut values = Vec::new();
+                for item in items {
+                    values.push(self.eval(item)?);
+                }
+                Value::Array(Rc::new(RefCell::new(values)))
+            }
+            Expr::Object(props) => {
+                let object = Object::default();
+                for (key, e) in props {
+                    let v = self.eval(e)?;
+                    set(&Value::Object(object.clone()), &Str(key.clone()), v)?;
+                }
+                Value::Object(object)
+            }
+            Expr::Index(target, index) => {
+                let (target, key) = (self.eval(target)?, self.eval(index)?);
+                get(&target, &key)?
+            }
+            Expr::SetIndex(target, index, op, value) => {
+                let (target, key) = (self.eval(target)?, self.eval(index)?);
+                let mut v = self.eval(value)?;
+                if let Some(op) = op {
+                    v = binary(op, get(&target, &key)?, v)?;
+                }
+                set(&target, &key, v.clone())?;
+                v
+            }
+            Expr::Member(target, name) => match (self.eval(target)?, name.as_str()) {
+                (Value::Array(a), "length") => Number(a.borrow().len() as f64),
+                (Str(s), "length") => Number(s.chars().count() as f64),
+                (v @ Value::Object(_), name) => get(&v, &Str(name.into()))?,
+                (v, name) => {
+                    let found = METHODS.iter().find(|(array, m)| {
+                        *m == name && matches!((&v, array), (Value::Array(_), true) | (Str(_), false))
+                    });
+                    match found {
+                        Some((_, m)) => Value::Method(Box::new(v), m),
+                        None => return Err(format!("{v} has no property '{name}'")),
+                    }
+                }
+            },
+            Expr::Unary(op, e) => match (*op, self.eval(e)?) {
+                ("!", v) => Bool(!truthy(&v)),
+                ("-", Number(n)) => Number(-n),
+                (op, v) => return Err(format!("cannot apply '{op}' to {v}")),
+            },
+            Expr::Binary(l, op @ ("&&" | "||"), r) => {
+                let left = self.eval(l)?;
+                if truthy(&left) == (*op == "||") { left } else { self.eval(r)? }
+            }
+            Expr::Binary(l, op, r) => {
+                let (a, b) = (self.eval(l)?, self.eval(r)?);
+                binary(op, a, b)?
+            }
+        })
+    }
+
+}
+
+fn position(key: &Value, len: usize) -> Result<usize, String> {
+    match key {
+        Value::Number(n) if *n >= 0.0 && n.fract() == 0.0 && (*n as usize) < len => Ok(*n as usize),
+        other => Err(format!("index {other} out of range (length {len})")),
+    }
+}
+
+fn get(target: &Value, key: &Value) -> Result<Value, String> {
+    match (target, key) {
+        (Value::Array(a), _) => {
+            let a = a.borrow();
+            Ok(a[position(key, a.len())?].clone())
+        }
+        // a missing property reads as null
+        (Value::Object(o), Value::Str(k)) => Ok(o
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == k)
+            .map_or(Value::Null, |(_, v)| v.clone())),
+        _ => Err(format!("cannot index {target} with {key}")),
+    }
+}
+
+fn set(target: &Value, key: &Value, value: Value) -> Result<(), String> {
+    match (target, key) {
+        (Value::Array(a), _) => {
+            let mut a = a.borrow_mut();
+            let i = position(key, a.len())?;
+            a[i] = value;
+        }
+        (Value::Object(o), Value::Str(k)) => {
+            let mut o = o.borrow_mut();
+            match o.iter_mut().find(|(name, _)| name == k) {
+                Some(slot) => slot.1 = value,
+                None => o.push((k.clone(), value)),
+            }
+        }
+        _ => return Err(format!("cannot index {target} with {key}")),
+    }
+    Ok(())
+}
+
+// (true = array method, false = string method)
+const METHODS: &[(bool, &str)] = &[
+    (true, "push"), (true, "splice"), (true, "pop"), (true, "join"), (true, "includes"), (true, "indexOf"),
+    (false, "split"), (false, "trim"), (false, "includes"),
+    (false, "toUpperCase"), (false, "toLowerCase"),
+];
+
+fn method(receiver: Value, name: &str, args: Vec<Value>) -> Result<Value, String> {
+    use Value::{Array, Bool, Null, Number, Str};
+    let new_array = |items| Array(Rc::new(RefCell::new(items)));
+    Ok(match (receiver, name, args.as_slice()) {
+        (Array(a), "push", _) => {
+            a.borrow_mut().extend(args.iter().cloned());
+            Number(a.borrow().len() as f64)
+        }
+        // splice(start, count) removes and returns those items
+        (Array(a), "splice", [Number(start), Number(count)]) => {
+            let mut a = a.borrow_mut();
+            let valid = |n: f64| n >= 0.0 && n.fract() == 0.0;
+            if !valid(*start) || !valid(*count) || *start as usize > a.len() {
+                return Err("splice: invalid start or count".into());
+            }
+            let from = *start as usize;
+            let to = from + (*count as usize).min(a.len() - from);
+            let removed = a.drain(from..to).collect();
+            new_array(removed)
+        }
+        (Array(a), "pop", []) => a.borrow_mut().pop().unwrap_or(Null),
+        (Array(a), "join", [Str(sep)]) => {
+            let parts: Vec<String> = a.borrow().iter().map(ToString::to_string).collect();
+            Str(parts.join(sep))
+        }
+        (Array(a), "includes", [x]) => Bool(a.borrow().contains(x)),
+        (Array(a), "indexOf", [x]) => {
+            Number(a.borrow().iter().position(|v| v == x).map_or(-1.0, |i| i as f64))
+        }
+        (Str(s), "split", [Str(sep)]) if sep.is_empty() => {
+            new_array(s.chars().map(|c| Str(c.to_string())).collect())
+        }
+        (Str(s), "split", [Str(sep)]) => {
+            new_array(s.split(sep.as_str()).map(|p| Str(p.to_string())).collect())
+        }
+        (Str(s), "trim", []) => Str(s.trim().to_string()),
+        (Str(s), "includes", [Str(x)]) => Bool(s.contains(x.as_str())),
+        (Str(s), "toUpperCase", []) => Str(s.to_uppercase()),
+        (Str(s), "toLowerCase", []) => Str(s.to_lowercase()),
+        _ => return Err(format!("wrong arguments for '{name}'")),
+    })
+}
+
+fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
+    let text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+    match name {
+        "print" => {
+            println!("{text}");
+            Ok(Value::Null)
+        }
+        "input" => {
+            print!("{text}");
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+            Ok(Value::Str(line.trim_end_matches(['\r', '\n']).to_string()))
+        }
+        // null if the file does not exist yet
+        "readFile" => match std::fs::read_to_string(&text) {
+            Ok(content) => Ok(Value::Str(content)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) => Err(format!("readFile: {text}: {e}")),
+        },
+        "writeFile" => match args.as_slice() {
+            [Value::Str(path), content] => std::fs::write(path, content.to_string())
+                .map(|_| Value::Null)
+                .map_err(|e| format!("writeFile: {path}: {e}")),
+            _ => Err("writeFile expects (path, content)".into()),
+        },
+        _ => text
+            .trim()
+            .parse()
+            .map(Value::Number)
+            .map_err(|_| format!("num: '{text}' is not a number")),
+    }
+}
+
+fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
+    use Value::{Bool, Number, Str};
+    Ok(match (op, a, b) {
+                ("==" | "===", a, b) => Bool(a == b),
+                ("!=" | "!==", a, b) => Bool(a != b),
+                ("+", Str(a), b) => Str(format!("{a}{b}")),
+                ("+", a, Str(b)) => Str(format!("{a}{b}")),
+                ("+", Number(a), Number(b)) => Number(a + b),
+                ("-", Number(a), Number(b)) => Number(a - b),
+                ("*", Number(a), Number(b)) => Number(a * b),
+                ("/", Number(a), Number(b)) => Number(a / b),
+                ("%", Number(a), Number(b)) => Number(a % b),
+                ("<", Number(a), Number(b)) => Bool(a < b),
+                (">", Number(a), Number(b)) => Bool(a > b),
+                ("<=", Number(a), Number(b)) => Bool(a <= b),
+                (">=", Number(a), Number(b)) => Bool(a >= b),
+                ("<", Str(a), Str(b)) => Bool(a < b),
+                (">", Str(a), Str(b)) => Bool(a > b),
+                ("<=", Str(a), Str(b)) => Bool(a <= b),
+                (">=", Str(a), Str(b)) => Bool(a >= b),
+                (op, a, b) => return Err(format!("cannot apply '{op}' to {a} and {b}")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer::lex, parser::parse};
+
+    fn run(src: &str) -> Result<Option<Value>, String> {
+        Interpreter::default().run(&parse(&lex(src)?)?)
+    }
+
+    fn number(src: &str) -> f64 {
+        match run(src) {
+            Ok(Some(Value::Number(n))) => n,
+            other => panic!("expected a number, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expressions_and_control_flow() {
+        assert_eq!(number("let x = 2; (x + 1) * 3;"), 9.0);
+        assert_eq!(number("let i = 0; let s = 0; while (i < 5) { i += 1; s += i; } s;"), 15.0);
+        assert_eq!(number("let x = 1; if (x > 0) { let x = 2; } x;"), 1.0);
+    }
+
+    #[test]
+    fn functions_recursion_and_closures() {
+        assert_eq!(number("function f(n) { if (n < 2) return n; return f(n-1) + f(n-2); } f(10);"), 55.0);
+        let src = "function counter() { let n = 0; function inc() { n += 1; return n; } return inc; }
+                   let c = counter(); c(); c();";
+        assert_eq!(number(src), 2.0);
+    }
+
+    #[test]
+    fn arrays_for_and_lines() {
+        let src = "let a = []; for (let i = 0; i < 4; i += 1) a.push(i); a[0] += 10; a[0] + a[3] + a.length;";
+        assert_eq!(number(src), 17.0);
+        assert!(run("[1][1];").is_err());
+        let (t, l) = crate::lexer::lex_lines("let a = 1;\nb;").unwrap();
+        let program = crate::parser::parse_lines(&t, &l).unwrap();
+        assert!(Interpreter::default().run(&program).unwrap_err().starts_with("line 2:"));
+    }
+
+    #[test]
+    fn objects_break_continue() {
+        assert_eq!(number("let o = {a: 1}; o.b = 2; o.a += 10; o[\"a\"] + o.b;"), 13.0);
+        let src = "let s = 0; for (let i = 0; i < 10; i += 1) { if (i == 2) continue; if (i == 5) break; s += i; } s;";
+        assert_eq!(number(src), 8.0);
+        assert_eq!(number("num(\" 42 \") + 1;"), 43.0);
+        assert!(run("break;").is_err());
+    }
+
+    #[test]
+    fn methods() {
+        let src = "let a = \"a,b,c\".split(\",\"); a.pop(); a.join(\"-\").toUpperCase();";
+        assert_eq!(run(src).unwrap(), Some(Value::Str("A-B".into())));
+        assert_eq!(number("[5, 6].indexOf(6);"), 1.0);
+        assert!(run("\"x\".pop();").is_err());
+    }
+
+    #[test]
+    fn splice() {
+        let src = "let a = [1, 2, 3, 4]; let cut = a.splice(1, 2); a.join(\",\") + cut.join(\",\");";
+        assert_eq!(run(src).unwrap(), Some(Value::Str("1,42,3".into())));
+        assert!(run("[1].splice(2, 1);").is_err());
+    }
+
+    #[test]
+    fn try_catch() {
+        let src = "let m = \"\"; try { throw \"boom\"; } catch (e) { m = e; } m;";
+        assert_eq!(run(src).unwrap(), Some(Value::Str("boom".into())));
+        let src = "function f() { try { return num(\"x\"); } catch (e) { return 7; } } f();";
+        assert_eq!(number(src), 7.0);
+        assert!(run("throw 1;").is_err());
+    }
+
+    #[test]
+    fn errors() {
+        assert!(run("y;").is_err());
+        assert!(run("const c = 1; c = 2;").is_err());
+        assert!(run("return 1;").is_err());
+        assert!(run("function f(a) {} f();").is_err());
+        assert!(run("let n = 1; n();").is_err());
+    }
+}
