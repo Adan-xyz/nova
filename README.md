@@ -35,11 +35,11 @@ for (let i = 0; i < 10; i += 1) {
 - Variabel: `let`, `const`
 - Operator: aritmetika, perbandingan, logika, `+=` `-=` `*=` `/=`, `++` `--`, ternary `?:`
 - Kontrol: `if`/`else`, `while`, `for`, `break`, `continue`
-- Fungsi: rekursi dan closure
+- Fungsi: rekursi, closure, fungsi anonim, `=>`
 - Error: `throw`, `try`/`catch`
 - Modul: `import "file.nova";`
 - Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`
-- Array: `length`, `push`, `pop`, `splice(start, count)`, `join`, `includes`, `indexOf`
+- Array: `length`, `push`, `pop`, `splice(start, count)`, `join`, `includes`, `indexOf`, `map`, `filter`, `forEach`
 - String: `length`, `split`, `trim`, `includes`, `toUpperCase`, `toLowerCase`
 
 ## Beda dengan JavaScript

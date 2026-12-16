@@ -1,11 +1,4 @@
-let n = 10;
-n *= 3;
-n /= 2;
-n++;
-print(n, n > 10 ? "besar" : "kecil");
-let funcs = [];
-for (let i = 0; i < 3; i++) {
-  function get() { return i; }
-  funcs.push(get);
-}
-print(funcs[0](), funcs[1](), funcs[2]());
+let prices = [15, 40, 8, 25];
+let big = prices.filter(p => p > 10);
+print(big.map(p => p * 2));
+big.forEach((p, i) => print(i, p));

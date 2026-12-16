@@ -19,6 +19,8 @@ pub enum Expr {
     Member(Box<Expr>, String),
     Object(Vec<(String, Expr)>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    // anonymous function or arrow: parameters, body
+    Function(Vec<String>, Rc<Vec<Stmt>>),
     // ++ / -- : target, "+" or "-", true if written before the target
     Update(Box<Expr>, &'static str, bool),
 }
@@ -342,8 +344,48 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // Called after '(': is the matching ')' followed by '=>'?
+    fn arrow_ahead(&self) -> bool {
+        let mut depth = 1;
+        for (i, t) in self.tokens.iter().enumerate().skip(self.pos) {
+            match t {
+                Token::Op("(") => depth += 1,
+                Token::Op(")") => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return matches!(self.tokens.get(i + 1), Some(Token::Op("=>")));
+            }
+        }
+        false
+    }
+
+    // Called at '=>'
+    fn arrow(&mut self, params: Vec<String>) -> Result<Expr, String> {
+        self.expect("=>")?;
+        let body = if self.eat("{") {
+            self.block()?
+        } else {
+            vec![Stmt::Return(Some(self.expression()?))]
+        };
+        Ok(Expr::Function(params, Rc::new(body)))
+    }
+
     fn primary(&mut self) -> Result<Expr, String> {
         Ok(match self.next() {
+            Token::Function => {
+                self.expect("(")?;
+                let params = self.list(")", Self::name)?;
+                self.expect("{")?;
+                Expr::Function(params, Rc::new(self.block()?))
+            }
+            Token::Op("(") if self.arrow_ahead() => {
+                let params = self.list(")", Self::name)?;
+                self.arrow(params)?
+            }
+            Token::Ident(n) if matches!(self.peek(), Token::Op("=>")) => {
+                self.arrow(vec![n.clone()])?
+            }
             Token::Op("(") => {
                 let e = self.expression()?;
                 self.expect(")")?;

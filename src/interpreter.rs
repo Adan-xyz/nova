@@ -339,6 +339,9 @@ impl Interpreter {
         let func = match callee {
             Value::Builtin(name) => return builtin(name, args),
             Value::Function(f) => f,
+            Value::Method(receiver, name @ ("map" | "filter" | "forEach")) => {
+                return self.each(*receiver, name, args);
+            }
             Value::Method(receiver, name) => return method(*receiver, name, args),
             other => return Err(format!("'{other}' is not a function")),
         };
@@ -366,6 +369,29 @@ impl Interpreter {
             Err(Signal::Error(e)) => Err(e),
             Err(Signal::Break | Signal::Continue) => Err("'break'/'continue' outside a loop".into()),
         }
+    }
+
+    // map, filter and forEach: the callback gets (item) or (item, index)
+    fn each(&mut self, receiver: Value, name: &str, args: Vec<Value>) -> Result<Value, String> {
+        let (Value::Array(array), [callback]) = (receiver, args.as_slice()) else {
+            return Err(format!("{name} expects one function"));
+        };
+        let items = array.borrow().clone(); // the callback may change the array
+        let with_index = matches!(callback, Value::Function(f) if f.params.len() == 2);
+        let mut out = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            let mut call_args = vec![item.clone()];
+            if with_index {
+                call_args.push(Value::Number(i as f64));
+            }
+            let result = self.call(callback.clone(), call_args)?;
+            match name {
+                "map" => out.push(result),
+                "filter" if truthy(&result) => out.push(item),
+                _ => {}
+            }
+        }
+        Ok(if name == "forEach" { Value::Null } else { Value::Array(Rc::new(RefCell::new(out))) })
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, String> {
@@ -457,6 +483,12 @@ impl Interpreter {
                 };
                 if *prefix { new } else { old }
             }
+            Expr::Function(params, body) => Value::Function(Rc::new(Function {
+                name: "anonymous".into(),
+                params: params.clone(),
+                body: body.clone(),
+                env: self.env.clone(),
+            })),
             Expr::Unary(op, e) => match (*op, self.eval(e)?) {
                 ("!", v) => Bool(!truthy(&v)),
                 ("-", Number(n)) => Number(-n),
@@ -526,7 +558,7 @@ fn set(target: &Value, key: &Value, value: Value) -> Result<(), String> {
 
 // (true = array method, false = string method)
 const METHODS: &[(bool, &str)] = &[
-    (true, "push"), (true, "splice"), (true, "pop"), (true, "join"), (true, "includes"), (true, "indexOf"),
+    (true, "push"), (true, "map"), (true, "filter"), (true, "forEach"), (true, "splice"), (true, "pop"), (true, "join"), (true, "includes"), (true, "indexOf"),
     (false, "split"), (false, "trim"), (false, "includes"),
     (false, "toUpperCase"), (false, "toLowerCase"),
 ];
@@ -713,6 +745,13 @@ mod tests {
         let src = "let f = []; for (let i = 0; i < 3; i++) { function g() { return i; } f.push(g); }
                    f[0]() * 100 + f[1]() * 10 + f[2]();";
         assert_eq!(number(src), 12.0);
+    }
+
+    #[test]
+    fn arrows_and_higher_order() {
+        let src = "let a = [1, 2, 3, 4].filter(x => x % 2 == 0).map((x, i) => x * 10 + i); a.join(\",\");";
+        assert_eq!(run(src).unwrap(), Some(Value::Str("20,41".into())));
+        assert_eq!(number("let s = 0; [1, 2].forEach(function (x) { s += x; }); (() => s + (1))();"), 4.0);
     }
 
     #[test]
