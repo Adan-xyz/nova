@@ -14,6 +14,26 @@ const OPS: &[&str] = &[
     "+", "-", "*", "/", "%", "=", "<", ">", "!", "(", ")", "{", "}", "[", "]", ",", ";", ".", ":",
 ];
 
+// Index of the '}' that closes a `${`, skipping braces inside quotes
+fn closing_brace(c: &[char], mut i: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut quote = None;
+    while i < c.len() {
+        match (quote, c[i]) {
+            (Some(_), '\\') => i += 1,
+            (Some(q), x) if x == q => quote = None,
+            (Some(_), _) => {}
+            (None, x @ ('"' | '\'' | '`')) => quote = Some(x),
+            (None, '{') => depth += 1,
+            (None, '}') if depth == 0 => return Some(i),
+            (None, '}') => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 // How a token is named in error messages
 impl std::fmt::Display for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -75,6 +95,48 @@ pub fn lex_positions(src: &str) -> Result<(Vec<Token>, Vec<usize>, Vec<usize>), 
                 "false" => Token::False, "null" => Token::Null,
                 _ => Token::Ident(word),
             });
+        } else if ch == '`' {
+            let start_line = line;
+            // `a${x}b` becomes ("a" + (x) + "b")
+            out.push(Token::Op("("));
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match c.get(i) {
+                    None => return Err(format!("line {start_line}:{col}: unterminated template string")),
+                    Some('`') => break,
+                    Some('\\') if i + 1 < c.len() => {
+                        i += 1;
+                        text.push(match c[i] { 'n' => '\n', 't' => '\t', x => x });
+                    }
+                    Some('$') if c.get(i + 1) == Some(&'{') => {
+                        let end = closing_brace(&c, i + 2)
+                            .ok_or(format!("line {line}: missing '}}' in template string"))?;
+                        let code: String = c[i + 2..end].iter().collect();
+                        let (mut inner, _, _) = lex_positions(&code)
+                            .map_err(|e| format!("line {line}: inside ${{...}}: {e}"))?;
+                        inner.pop(); // Eof
+                        out.push(Token::Str(std::mem::take(&mut text)));
+                        out.extend([Token::Op("+"), Token::Op("(")]);
+                        out.extend(inner);
+                        out.extend([Token::Op(")"), Token::Op("+")]);
+                        line += code.matches('\n').count();
+                        i = end;
+                    }
+                    Some(&x) => {
+                        if x == '\n' {
+                            line += 1;
+                            line_start = i + 1;
+                        }
+                        text.push(x);
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+            out.extend([Token::Str(text), Token::Op(")")]);
+            lines.resize(out.len(), start_line);
+            cols.resize(out.len(), col);
         } else if ch == '"' || ch == '\'' {
             let mut s = String::new();
             i += 1;

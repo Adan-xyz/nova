@@ -4,6 +4,8 @@ Bahasa pemrograman kecil dengan sintaks mirip JavaScript, berupa tree-walking in
 
 ## Menjalankan
 
+Ekstensi file: `.nova` atau `.nv`. Ekstensi boleh tidak ditulis, di terminal maupun di `import`.
+
 ```sh
 cargo run                  # REPL (Ctrl+D untuk keluar)
 cargo run -- todo.nova     # jalankan file
@@ -40,6 +42,7 @@ for (let i = 0; i < 10; i += 1) {
 - Modul: `import "file.nova";`
 - Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`
 - Array: `length`, `push`, `pop`, `splice(start, count)`, `join`, `includes`, `indexOf`, `map`, `filter`, `forEach`
+- Template literal: `` `Halo ${nama}` ``
 - String: `length`, `split`, `trim`, `includes`, `toUpperCase`, `toLowerCase`
 
 ## Beda dengan JavaScript

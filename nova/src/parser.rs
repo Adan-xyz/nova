@@ -31,8 +31,8 @@ pub enum Stmt {
     Expr(Expr),
     Block(Vec<Stmt>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
-    // condition, body, `for` step
-    While(Expr, Box<Stmt>, Option<Expr>),
+    // condition, body, `for` step, copy loop variables each iteration
+    While(Expr, Box<Stmt>, Option<Expr>, bool),
     Break,
     Continue,
     Import(String),
@@ -48,6 +48,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     lines: &'a [usize],
     pos: usize,
+    // functions parsed so far, to spot closures inside a loop
+    functions: usize,
 }
 
 fn update(target: Expr, op: &str, prefix: bool) -> Result<Expr, String> {
@@ -167,6 +169,7 @@ impl<'a> Parser<'a> {
         let stmt = match self.peek() {
             Token::Function => {
                 self.pos += 1;
+                self.functions += 1;
                 let name = self.name()?;
                 self.expect("(")?;
                 let params = self.list(")", Self::name)?;
@@ -185,13 +188,16 @@ impl<'a> Parser<'a> {
             Token::For => {
                 self.pos += 1;
                 self.expect("(")?;
+                let is_let = matches!(self.peek(), Token::Let);
+                let before = self.functions;
                 let init = self.statement()?;
                 let cond = self.expression()?;
                 self.expect(";")?;
                 let step = self.expression()?;
                 self.expect(")")?;
                 let body = Box::new(self.statement()?);
-                return Ok(Stmt::Block(vec![init, Stmt::While(cond, body, Some(step))]));
+                let copy = is_let && self.functions > before;
+                return Ok(Stmt::Block(vec![init, Stmt::While(cond, body, Some(step), copy)]));
             }
             Token::Import => {
                 self.pos += 1;
@@ -239,7 +245,7 @@ impl<'a> Parser<'a> {
             Token::While => {
                 self.pos += 1;
                 let cond = self.condition()?;
-                return Ok(Stmt::While(cond, Box::new(self.statement()?), None));
+                return Ok(Stmt::While(cond, Box::new(self.statement()?), None, false));
             }
             Token::Let | Token::Const => {
                 let constant = *self.next() == Token::Const;
@@ -363,6 +369,7 @@ impl<'a> Parser<'a> {
     // Called at '=>'
     fn arrow(&mut self, params: Vec<String>) -> Result<Expr, String> {
         self.expect("=>")?;
+        self.functions += 1;
         let body = if self.eat("{") {
             self.block()?
         } else {
@@ -374,6 +381,7 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Result<Expr, String> {
         Ok(match self.next() {
             Token::Function => {
+                self.functions += 1;
                 self.expect("(")?;
                 let params = self.list(")", Self::name)?;
                 self.expect("{")?;
@@ -427,7 +435,7 @@ pub fn parse_lines(tokens: &[Token], lines: &[usize]) -> Result<Vec<Stmt>, Strin
 }
 
 fn parse_positions(tokens: &[Token], lines: &[usize], cols: &[usize]) -> Result<Vec<Stmt>, String> {
-    let mut p = Parser { tokens, lines, pos: 0 };
+    let mut p = Parser { tokens, lines, pos: 0, functions: 0 };
     let mut out = Vec::new();
     loop {
         while p.eat(";") {}

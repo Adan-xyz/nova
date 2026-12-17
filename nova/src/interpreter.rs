@@ -157,6 +157,15 @@ impl Scope {
     }
 }
 
+// Only declarations need a scope of their own
+fn declares(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::At(_, inner) => declares(inner),
+        Stmt::Let { .. } | Stmt::Function { .. } => true,
+        _ => false,
+    }
+}
+
 // Why execution stopped early
 enum Signal {
     Return(Value),
@@ -178,6 +187,8 @@ pub struct Interpreter {
     // folder that relative imports start from
     base: PathBuf,
     imported: HashSet<PathBuf>,
+    // dependency name -> its main file, filled by `nova run`
+    pub deps: HashMap<String, PathBuf>,
 }
 
 impl Default for Interpreter {
@@ -193,6 +204,7 @@ impl Default for Interpreter {
             globals,
             base: PathBuf::new(),
             imported: HashSet::new(),
+            deps: HashMap::new(),
         }
     }
 }
@@ -211,7 +223,21 @@ impl Interpreter {
     /// Runs a file in the global scope, once. Also used by `import`.
     pub fn load(&mut self, path: &Path) -> Result<Option<Value>, String> {
         let name = path.display();
-        let full = self.base.join(path).canonicalize().map_err(|e| format!("{name}: {e}"))?;
+        let mut target = self.base.join(path);
+        // no extension given: try .nova, then .nv
+        if target.extension().is_none() {
+            if let Some(found) = ["nova", "nv"]
+                .iter()
+                .map(|ext| target.with_extension(ext))
+                .find(|p| p.is_file())
+            {
+                target = found;
+            } else if let Some(main) = path.to_str().and_then(|n| self.deps.get(n)) {
+                // no local file with that name: use the dependency
+                target = main.clone();
+            }
+        }
+        let full = target.canonicalize().map_err(|e| format!("{name}: {e}"))?;
         if !self.imported.insert(full.clone()) {
             return Ok(None);
         }
@@ -247,6 +273,9 @@ impl Interpreter {
     }
 
     fn scoped(&mut self, stmt: &Stmt) -> Result<(), Signal> {
+        if !declares(stmt) {
+            return self.exec(stmt).map(|_| ());
+        }
         let env = Scope::child(Some(self.env.clone()));
         self.within(env, std::slice::from_ref(stmt))
     }
@@ -283,8 +312,12 @@ impl Interpreter {
                 return Err(Signal::Return(v));
             }
             Stmt::Block(body) => {
-                let env = Scope::child(Some(self.env.clone()));
-                self.within(env, body)?;
+                if body.iter().any(declares) {
+                    let env = Scope::child(Some(self.env.clone()));
+                    self.within(env, body)?;
+                } else {
+                    self.block(body)?;
+                }
             }
             Stmt::If(cond, then, other) => {
                 if truthy(&self.eval(cond)?) {
@@ -315,18 +348,20 @@ impl Interpreter {
             }
             Stmt::Break => return Err(Signal::Break),
             Stmt::Continue => return Err(Signal::Continue),
-            Stmt::While(cond, body, step) => {
+            Stmt::While(cond, body, step, copy) => {
                 while truthy(&self.eval(cond)?) {
                     match self.scoped(body) {
                         Ok(()) | Err(Signal::Continue) => {}
                         Err(Signal::Break) => break,
                         Err(other) => return Err(other),
                     }
-                    if let Some(step) = step {
-                        // like JS `let`: closures keep this iteration's variables
+                    // like JS `let`: closures keep this iteration's variables
+                    if *copy {
                         let vars = self.env.vars.borrow().clone();
                         let parent = self.env.parent.clone();
                         self.env = Rc::new(Scope { vars: RefCell::new(vars), parent });
+                    }
+                    if let Some(step) = step {
                         self.eval(step)?;
                     }
                 }
@@ -758,6 +793,18 @@ mod tests {
     fn error_columns() {
         let e = crate::parser::compile("let a = 1;\nlet = 2;").unwrap_err();
         assert_eq!(e, "line 2:5: expected a name, found '='");
+    }
+
+    #[test]
+    fn loop_without_let() {
+        assert_eq!(number("let i = 0; let s = 0; for (i = 0; i < 3; i++) { s += i; } i * 10 + s;"), 33.0);
+    }
+
+    #[test]
+    fn template_strings() {
+        let src = "let n = 2; `n=${n}, next=${n + 1}, ${ {a: \"}\"}.a }`;";
+        assert_eq!(run(src).unwrap(), Some(Value::Str("n=2, next=3, }".into())));
+        assert!(run("`abc").is_err());
     }
 
     #[test]

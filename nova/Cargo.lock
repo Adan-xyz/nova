@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "lang"
+name = "nova"
 version = "0.1.0"
