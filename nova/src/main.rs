@@ -40,6 +40,15 @@ fn run_file(it: &mut Interpreter, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Forget the pinned commits and fetch the newest ones
+fn update() -> Result<(), String> {
+    match std::fs::remove_file(package::LOCK) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    package::resolve(Path::new(".")).map(|_| println!("{} updated", package::LOCK))
+}
+
 fn init() -> Result<(), String> {
     if Path::new(MANIFEST).exists() {
         return Err(format!("{MANIFEST} already exists"));
@@ -69,6 +78,7 @@ fn main() {
                 it.deps = deps;
                 run_file(&mut it, &main)
             }),
+            "update" => update(),
             path => run_file(&mut it, Path::new(path)),
         };
         if let Err(e) = result {

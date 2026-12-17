@@ -1,3 +1,2 @@
-import "math";
-
-print(square(9));
+import "sapa";
+sapa("Moona");

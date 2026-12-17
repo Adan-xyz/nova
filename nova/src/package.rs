@@ -2,20 +2,54 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 pub const MANIFEST: &str = "hoshinova";
-const LOCK: &str = "hoshinova.lock";
+pub const LOCK: &str = "hoshinova.lock";
+
+#[derive(Clone)]
+enum Source {
+    Path(String),
+    // want: "" (default branch), "tag:v1" or "rev:abc123"
+    Git { url: String, want: String },
+}
 
 struct Manifest {
     version: String,
     main: String,
-    // name, path as written
-    deps: Vec<(String, String)>,
+    deps: Vec<(String, Source)>,
 }
 
-fn quoted(text: &str) -> Option<&str> {
-    text.split('"').nth(1)
+fn unquote(text: &str) -> &str {
+    text.trim().trim_matches('"')
+}
+
+// `{ git = "url", tag = "v1" }`
+fn source(name: &str, value: &str) -> Result<Source, String> {
+    let body = value.trim().trim_start_matches('{').trim_end_matches('}');
+    let mut fields = HashMap::new();
+    for part in body.split(',').filter(|p| !p.trim().is_empty()) {
+        let (k, v) = part.split_once('=').ok_or(format!("dependency '{name}': cannot read '{part}'"))?;
+        fields.insert(k.trim(), unquote(v).to_string());
+    }
+    let (path, git) = (fields.remove("path"), fields.remove("git"));
+    let (tag, rev) = (fields.remove("tag"), fields.remove("rev"));
+    if let Some(key) = fields.keys().next() {
+        return Err(format!("dependency '{name}': unknown key '{key}'"));
+    }
+    match (path, git, tag, rev) {
+        (Some(path), None, None, None) => Ok(Source::Path(path)),
+        (None, Some(url), tag, rev) if tag.is_none() || rev.is_none() => {
+            let want = match (tag, rev) {
+                (Some(t), _) => format!("tag:{t}"),
+                (_, Some(r)) => format!("rev:{r}"),
+                _ => String::new(),
+            };
+            Ok(Source::Git { url, want })
+        }
+        _ => Err(format!("dependency '{name}': use `path`, or `git` with `tag` or `rev`")),
+    }
 }
 
 fn read(dir: &Path) -> Result<Manifest, String> {
@@ -34,39 +68,127 @@ fn read(dir: &Path) -> Result<Manifest, String> {
         let Some((key, value)) = line.split_once('=') else {
             return Err(format!("{}: cannot read '{line}'", file.display()));
         };
-        let (key, value) = (key.trim(), value.trim());
-        match (section, key) {
-            ("", "version") => m.version = quoted(value).unwrap_or(value).into(),
-            ("", "main") => m.main = quoted(value).unwrap_or(value).into(),
-            ("[dependencies]", name) => {
-                // name = { path = "../math" }
-                let path = value
-                    .split_once("path")
-                    .and_then(|(_, rest)| quoted(rest))
-                    .ok_or(format!("dependency '{name}': only `path` is supported for now"))?;
-                m.deps.push((name.into(), path.into()));
-            }
+        match (section, key.trim()) {
+            ("", "version") => m.version = unquote(value).into(),
+            ("", "main") => m.main = unquote(value).into(),
+            ("[dependencies]", name) => m.deps.push((name.into(), source(name, value)?)),
             _ => {}
         }
     }
     Ok(m)
 }
 
-/// Reads the project in `root`, writes the lock file, and returns
-/// the main file plus the main file of every dependency.
-pub fn resolve(root: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
-    let project = read(root).map_err(|e| format!("{e} (run `nova init` first)"))?;
-    let mut mains = HashMap::new();
-    let mut dirs = HashMap::new();
-    let mut lock = BTreeMap::new();
-    let mut queue: Vec<(PathBuf, String, String)> =
-        project.deps.into_iter().map(|(n, p)| (root.to_path_buf(), n, p)).collect();
+// (url, want) -> commit, as recorded by the last run
+fn locked(root: &Path) -> HashMap<(String, String), String> {
+    let mut pins = HashMap::new();
+    let text = fs::read_to_string(root.join(LOCK)).unwrap_or_default();
+    for block in text.split("[[package]]") {
+        let field = |key: &str| {
+            block.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == key).then(|| unquote(v).to_string())
+            })
+        };
+        if let (Some(url), Some(want), Some(commit)) = (field("git"), field("want"), field("commit")) {
+            pins.insert((url, want), commit);
+        }
+    }
+    pins
+}
 
-    while let Some((parent, name, path)) = queue.pop() {
-        let dir = parent
-            .join(&path)
-            .canonicalize()
-            .map_err(|e| format!("dependency '{name}' at {path}: {e}"))?;
+fn git(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        // no transports that can run arbitrary commands
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh:git:file")
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+// Returns the checkout folder and its commit, cloning only when needed
+fn fetch(cache: &Path, url: &str, want: &str, pin: Option<&String>) -> Result<(PathBuf, String), String> {
+    let key: String = url.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let is_hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
+    if let Some(commit) = pin {
+        if !is_hex(commit) {
+            return Err(format!("{LOCK}: bad commit '{commit}'"));
+        }
+        let dir = cache.join(format!("{key}-{commit}"));
+        if dir.is_dir() {
+            return Ok((dir, commit.clone()));
+        }
+    }
+    let reference = match (pin, want.split_once(':')) {
+        (Some(commit), _) => Some(commit.clone()),
+        (None, Some(("tag", tag))) => Some(format!("refs/tags/{tag}")),
+        (None, Some(("rev", rev))) if is_hex(rev) => Some(rev.to_string()),
+        (None, None) => None,
+        _ => return Err(format!("bad `rev` or `tag` for {url}")),
+    };
+
+    fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    let tmp = cache.join(format!("tmp-{}-{key}", std::process::id()));
+    fs::remove_dir_all(&tmp).ok();
+    let tmp_text = tmp.to_str().ok_or("cache path is not valid text")?;
+    println!("Fetching {url}");
+    let result = git(&["clone", "--quiet", "--", url, tmp_text]).and_then(|_| {
+        if let Some(r) = &reference {
+            git(&["-C", tmp_text, "checkout", "--quiet", "--detach", r])?;
+        }
+        git(&["-C", tmp_text, "rev-parse", "HEAD"])
+    });
+    let commit = match result {
+        Ok(commit) => commit,
+        Err(e) => {
+            fs::remove_dir_all(&tmp).ok();
+            return Err(format!("{url}: {e}"));
+        }
+    };
+    let dir = cache.join(format!("{key}-{commit}"));
+    if dir.is_dir() {
+        fs::remove_dir_all(&tmp).ok();
+    } else {
+        fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
+    }
+    Ok((dir, commit))
+}
+
+/// Reads the project in `root`, fetches dependencies, writes the lock file,
+/// and returns the main file plus the main file of every dependency.
+pub fn resolve(root: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    resolve_with(root, &PathBuf::from(home).join(".nova/git"))
+}
+
+fn resolve_with(root: &Path, cache: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
+    let project = read(root).map_err(|e| format!("{e} (run `nova init` first)"))?;
+    let pins = locked(root);
+    let mut mains = HashMap::new();
+    let mut dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut lock = BTreeMap::new();
+    // parent folder, is the parent from git, name, source
+    let mut queue: Vec<(PathBuf, bool, String, Source)> =
+        project.deps.into_iter().map(|(n, s)| (root.to_path_buf(), false, n, s)).collect();
+
+    while let Some((parent, from_git, name, source)) = queue.pop() {
+        let (dir, is_git, entry) = match &source {
+            Source::Path(path) => {
+                // downloaded code must not point at folders on this device
+                if from_git {
+                    return Err(format!("'{name}': a git package cannot use `path` dependencies"));
+                }
+                (parent.join(path), false, format!("path = \"{path}\"\n"))
+            }
+            Source::Git { url, want } => {
+                let (dir, commit) = fetch(cache, url, want, pins.get(&(url.clone(), want.clone())))?;
+                (dir, true, format!("git = \"{url}\"\nwant = \"{want}\"\ncommit = \"{commit}\"\n"))
+            }
+        };
+        let dir = dir.canonicalize().map_err(|e| format!("dependency '{name}': {e}"))?;
         if let Some(other) = dirs.get(&name) {
             if *other != dir {
                 return Err(format!("two different dependencies are named '{name}'"));
@@ -78,15 +200,18 @@ pub fn resolve(root: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), Strin
             .join(&dep.main)
             .canonicalize()
             .map_err(|e| format!("dependency '{name}': {}: {e}", dep.main))?;
+        if is_git && !main.starts_with(&dir) {
+            return Err(format!("dependency '{name}': main is outside the package"));
+        }
         mains.insert(name.clone(), main);
         dirs.insert(name.clone(), dir.clone());
-        lock.insert(name, (dep.version, path));
-        queue.extend(dep.deps.into_iter().map(|(n, p)| (dir.clone(), n, p)));
+        lock.insert(name, format!("version = \"{}\"\n{entry}", dep.version));
+        queue.extend(dep.deps.into_iter().map(|(n, s)| (dir.clone(), is_git, n, s)));
     }
 
     let mut text = String::from("# generated by nova, do not edit\n");
-    for (name, (version, path)) in &lock {
-        text += &format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\npath = \"{path}\"\n");
+    for (name, entry) in &lock {
+        text += &format!("\n[[package]]\nname = \"{name}\"\n{entry}");
     }
     fs::write(root.join(LOCK), text).map_err(|e| format!("{LOCK}: {e}"))?;
     Ok((root.join(project.main), mains))
@@ -96,17 +221,53 @@ pub fn resolve(root: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), Strin
 mod tests {
     use super::*;
 
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nova-{name}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    fn package(dir: &Path, deps: &str, code: &str) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join(MANIFEST), format!("[dependencies]\n{deps}\n")).unwrap();
+        fs::write(dir.join("src/main.nova"), code).unwrap();
+    }
+
+    fn commit(repo: &Path) {
+        let r = repo.to_str().unwrap();
+        git(&["-C", r, "add", "."]).unwrap();
+        git(&["-C", r, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "-m", "x"]).unwrap();
+    }
+
     #[test]
     fn resolves_path_dependency() {
-        let base = std::env::temp_dir().join(format!("nova-test-{}", std::process::id()));
-        for (dir, deps) in [("app", "math = { path = \"../math\" }"), ("math", "")] {
-            fs::create_dir_all(base.join(dir).join("src")).unwrap();
-            fs::write(base.join(dir).join(MANIFEST), format!("[dependencies]\n{deps}\n")).unwrap();
-            fs::write(base.join(dir).join("src/main.nova"), "").unwrap();
-        }
-        let (_, deps) = resolve(&base.join("app")).unwrap();
+        let base = temp("path");
+        package(&base.join("app"), "math = { path = \"../math\" }", "");
+        package(&base.join("math"), "", "");
+        let (_, deps) = resolve_with(&base.join("app"), &base.join("cache")).unwrap();
         assert!(deps["math"].ends_with("math/src/main.nova"));
-        assert!(base.join("app").join(LOCK).is_file());
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn git_dependency_stays_pinned() {
+        let base = temp("git");
+        let (app, lib, cache) = (base.join("app"), base.join("lib"), base.join("cache"));
+        package(&lib, "", "1;");
+        git(&["init", "--quiet", lib.to_str().unwrap()]).unwrap();
+        commit(&lib);
+        package(&app, &format!("lib = {{ git = \"file://{}\" }}", lib.display()), "");
+        let load = || {
+            let (_, deps) = resolve_with(&app, &cache).unwrap();
+            fs::read_to_string(&deps["lib"]).unwrap()
+        };
+        assert_eq!(load(), "1;");
+        fs::write(lib.join("src/main.nova"), "2;").unwrap();
+        commit(&lib);
+        assert_eq!(load(), "1;"); // the lock keeps the old commit
+        fs::remove_file(app.join(LOCK)).unwrap();
+        assert_eq!(load(), "2;");
         fs::remove_dir_all(base).ok();
     }
 }

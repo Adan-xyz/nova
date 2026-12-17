@@ -4,3 +4,10 @@
 name = "math"
 version = "0.1.0"
 path = "../math"
+
+[[package]]
+name = "sapa"
+version = "0.1.0"
+git = "https://github.com/Adan-xyz/sapa"
+want = ""
+commit = "69e73927ec112facec91378329d12d4de0199af3"
