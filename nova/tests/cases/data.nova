@@ -1,0 +1,10 @@
+let o = {a: 1};
+o.b = "two";
+print(o);
+
+let a = [3, 1];
+a.push(2);
+print(a, a.length);
+print(a.splice(0, 1), a);
+
+print("a-b".split("-").join("+").toUpperCase());

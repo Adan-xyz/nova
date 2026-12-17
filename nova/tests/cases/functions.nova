@@ -1,0 +1,17 @@
+function fib(n) {
+  return n < 2 ? n : fib(n - 1) + fib(n - 2);
+}
+print(fib(10));
+
+function counter() {
+  let n = 0;
+  return () => ++n;
+}
+let next = counter();
+print(next(), next());
+
+let funcs = [];
+for (let i = 0; i < 3; i++) funcs.push(() => i);
+print(funcs[0](), funcs[1](), funcs[2]());
+
+print([1, 2, 3, 4].filter(n => n % 2 == 0).map(n => n * 10));

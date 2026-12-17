@@ -1,0 +1,2 @@
+import "lib/shapes" as s;
+print(s.square(4));
