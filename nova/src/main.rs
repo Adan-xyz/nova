@@ -13,7 +13,7 @@ fn execute(it: &mut Interpreter, src: &str) {
     match result {
         Ok(Some(v)) if v != interpreter::Value::Null => println!("{v}"),
         Ok(_) => {}
-        Err(e) => eprintln!("error: {e}"),
+        Err(e) => eprintln!("error: {}", e.replace(interpreter::LOCATED, "")),
     }
 }
 
@@ -40,13 +40,11 @@ fn run_file(it: &mut Interpreter, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// Forget the pinned commits and fetch the newest ones
+// Fetch the newest commits
 fn update() -> Result<(), String> {
-    match std::fs::remove_file(package::LOCK) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-        _ => {}
-    }
-    package::resolve(Path::new(".")).map(|_| println!("{} updated", package::LOCK))
+    package::update(Path::new("."))?;
+    println!("{} updated", package::LOCK);
+    Ok(())
 }
 
 fn init() -> Result<(), String> {
@@ -82,7 +80,7 @@ fn main() {
             path => run_file(&mut it, Path::new(path)),
         };
         if let Err(e) = result {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", e.replace(interpreter::LOCATED, ""));
             std::process::exit(1);
         }
         return;

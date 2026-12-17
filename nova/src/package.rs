@@ -161,12 +161,19 @@ fn fetch(cache: &Path, url: &str, want: &str, pin: Option<&String>) -> Result<(P
 /// and returns the main file plus the main file of every dependency.
 pub fn resolve(root: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    resolve_with(root, &PathBuf::from(home).join(".nova/git"))
+    resolve_with(root, &PathBuf::from(home).join(".nova/git"), false)
 }
 
-fn resolve_with(root: &Path, cache: &Path) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
+/// Like `resolve`, but ignores the pinned commits. The old lock file
+/// stays untouched unless everything succeeds.
+pub fn update(root: &Path) -> Result<(), String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    resolve_with(root, &PathBuf::from(home).join(".nova/git"), true).map(|_| ())
+}
+
+fn resolve_with(root: &Path, cache: &Path, fresh: bool) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
     let project = read(root).map_err(|e| format!("{e} (run `nova init` first)"))?;
-    let pins = locked(root);
+    let pins = if fresh { HashMap::new() } else { locked(root) };
     let mut mains = HashMap::new();
     let mut dirs: HashMap<String, PathBuf> = HashMap::new();
     let mut lock = BTreeMap::new();
@@ -213,7 +220,11 @@ fn resolve_with(root: &Path, cache: &Path) -> Result<(PathBuf, HashMap<String, P
     for (name, entry) in &lock {
         text += &format!("\n[[package]]\nname = \"{name}\"\n{entry}");
     }
-    fs::write(root.join(LOCK), text).map_err(|e| format!("{LOCK}: {e}"))?;
+    // write beside it, then swap: never leaves a half-written lock
+    let tmp = root.join(format!("{LOCK}.tmp"));
+    fs::write(&tmp, text)
+        .and_then(|_| fs::rename(&tmp, root.join(LOCK)))
+        .map_err(|e| format!("{LOCK}: {e}"))?;
     Ok((root.join(project.main), mains))
 }
 
@@ -245,7 +256,7 @@ mod tests {
         let base = temp("path");
         package(&base.join("app"), "math = { path = \"../math\" }", "");
         package(&base.join("math"), "", "");
-        let (_, deps) = resolve_with(&base.join("app"), &base.join("cache")).unwrap();
+        let (_, deps) = resolve_with(&base.join("app"), &base.join("cache"), false).unwrap();
         assert!(deps["math"].ends_with("math/src/main.nova"));
         fs::remove_dir_all(base).ok();
     }
@@ -259,15 +270,20 @@ mod tests {
         commit(&lib);
         package(&app, &format!("lib = {{ git = \"file://{}\" }}", lib.display()), "");
         let load = || {
-            let (_, deps) = resolve_with(&app, &cache).unwrap();
+            let (_, deps) = resolve_with(&app, &cache, false).unwrap();
             fs::read_to_string(&deps["lib"]).unwrap()
         };
         assert_eq!(load(), "1;");
         fs::write(lib.join("src/main.nova"), "2;").unwrap();
         commit(&lib);
         assert_eq!(load(), "1;"); // the lock keeps the old commit
-        fs::remove_file(app.join(LOCK)).unwrap();
+        resolve_with(&app, &cache, true).unwrap(); // update
         assert_eq!(load(), "2;");
+        // a failed update keeps the old lock
+        let before = fs::read_to_string(app.join(LOCK)).unwrap();
+        fs::remove_dir_all(&lib).unwrap();
+        assert!(resolve_with(&app, &cache, true).is_err());
+        assert_eq!(fs::read_to_string(app.join(LOCK)).unwrap(), before);
         fs::remove_dir_all(base).ok();
     }
 }

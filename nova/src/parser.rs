@@ -35,7 +35,8 @@ pub enum Stmt {
     While(Expr, Box<Stmt>, Option<Expr>, bool),
     Break,
     Continue,
-    Import(String),
+    // path, and the name given with `as`
+    Import(String, Option<String>),
     Throw(Expr),
     // try body, name of the caught error, catch body
     Try(Vec<Stmt>, String, Vec<Stmt>),
@@ -202,7 +203,17 @@ impl<'a> Parser<'a> {
             Token::Import => {
                 self.pos += 1;
                 match self.next() {
-                    Token::Str(path) => Stmt::Import(path.clone()),
+                    Token::Str(path) => {
+                        // `as` is only special here, so it stays usable as a name
+                        let alias = match self.peek() {
+                            Token::Ident(word) if word == "as" => {
+                                self.pos += 1;
+                                Some(self.name()?)
+                            }
+                            _ => None,
+                        };
+                        Stmt::Import(path.clone(), alias)
+                    }
                     t => return Err(format!("expected a file name string, found {t}")),
                 }
             }

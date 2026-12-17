@@ -9,6 +9,8 @@ use std::{
 };
 
 const MAX_DEPTH: usize = 500;
+// invisible mark between the "line N: " prefix and the message
+pub const LOCATED: char = '\u{1}';
 
 #[derive(Clone)]
 pub enum Value {
@@ -20,6 +22,7 @@ pub enum Value {
     Object(Object),
     Function(Rc<Function>),
     Array(Array),
+    Module(Env),
     // a method bound to its receiver
     Method(Box<Value>, &'static str),
 }
@@ -47,6 +50,7 @@ impl PartialEq for Value {
             (Object(a), Object(b)) => Rc::ptr_eq(a, b),
             (Function(a), Function(b)) => Rc::ptr_eq(a, b),
             (Array(a), Array(b)) => Rc::ptr_eq(a, b),
+            (Module(a), Module(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -56,6 +60,7 @@ impl Value {
     // depth limit: an array may contain itself
     fn show(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
         match self {
+            Value::Module(_) => write!(f, "[module]"),
             Value::Array(_) if depth > 5 => write!(f, "[...]"),
             Value::Array(items) => {
                 write!(f, "[")?;
@@ -109,7 +114,7 @@ fn truthy(v: &Value) -> bool {
         Value::Str(s) => !s.is_empty(),
         Value::Bool(b) => *b,
         Value::Null => false,
-        Value::Builtin(_) | Value::Object(_) | Value::Function(_) | Value::Array(_) | Value::Method(..) => true,
+        Value::Builtin(_) | Value::Object(_) | Value::Function(_) | Value::Array(_) | Value::Method(..) | Value::Module(_) => true,
     }
 }
 
@@ -161,7 +166,7 @@ impl Scope {
 fn declares(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::At(_, inner) => declares(inner),
-        Stmt::Let { .. } | Stmt::Function { .. } => true,
+        Stmt::Let { .. } | Stmt::Function { .. } | Stmt::Import(_, Some(_)) => true,
         _ => false,
     }
 }
@@ -183,10 +188,13 @@ impl From<String> for Signal {
 pub struct Interpreter {
     env: Env,
     depth: usize,
-    globals: Env,
+    // top scope of the file being run
+    root: Env,
+    modules: HashMap<PathBuf, Env>,
     // folder that relative imports start from
     base: PathBuf,
-    imported: HashSet<PathBuf>,
+    // files already included, per top scope
+    imported: HashSet<(usize, PathBuf)>,
     // dependency name -> its main file, filled by `nova run`
     pub deps: HashMap<String, PathBuf>,
 }
@@ -201,7 +209,8 @@ impl Default for Interpreter {
         Interpreter {
             env: globals.clone(),
             depth: 0,
-            globals,
+            root: globals,
+            modules: HashMap::new(),
             base: PathBuf::new(),
             imported: HashSet::new(),
             deps: HashMap::new(),
@@ -220,9 +229,7 @@ impl Interpreter {
         }
     }
 
-    /// Runs a file in the global scope, once. Also used by `import`.
-    pub fn load(&mut self, path: &Path) -> Result<Option<Value>, String> {
-        let name = path.display();
+    fn locate(&self, path: &Path) -> Result<PathBuf, String> {
         let mut target = self.base.join(path);
         // no extension given: try .nova, then .nv
         if target.extension().is_none() {
@@ -237,23 +244,52 @@ impl Interpreter {
                 target = main.clone();
             }
         }
-        let full = target.canonicalize().map_err(|e| format!("{name}: {e}"))?;
-        if !self.imported.insert(full.clone()) {
-            return Ok(None);
-        }
+        target.canonicalize().map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    // Runs the file with `root` as its top scope
+    fn run_file(&mut self, full: &Path, root: Env) -> Result<Option<Value>, String> {
         let folder = full.parent().map(Path::to_path_buf).unwrap_or_default();
         let base = std::mem::replace(&mut self.base, folder);
-        let env = std::mem::replace(&mut self.env, self.globals.clone());
-        let result = std::fs::read_to_string(&full)
+        let env = std::mem::replace(&mut self.env, root.clone());
+        let previous = std::mem::replace(&mut self.root, root);
+        let result = std::fs::read_to_string(full)
             .map_err(|e| e.to_string())
             .and_then(|src| compile(&src))
             .and_then(|program| self.run(&program));
         self.base = base;
         self.env = env;
-        if result.is_err() {
-            self.imported.remove(&full); // allow a retry in the REPL
+        self.root = previous;
+        result
+    }
+
+    /// `import "x";` and the main file: names land in the current top scope.
+    pub fn load(&mut self, path: &Path) -> Result<Option<Value>, String> {
+        let full = self.locate(path)?;
+        let key = (Rc::as_ptr(&self.root) as usize, full.clone());
+        if !self.imported.insert(key.clone()) {
+            return Ok(None);
         }
-        result.map_err(|e| format!("{name}: {e}"))
+        let result = self.run_file(&full, self.root.clone());
+        if result.is_err() {
+            self.imported.remove(&key); // allow a retry in the REPL
+        }
+        result.map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    // `import "x" as y;`: the file gets a top scope of its own
+    fn module(&mut self, path: &Path) -> Result<Env, String> {
+        let full = self.locate(path)?;
+        if let Some(env) = self.modules.get(&full) {
+            return Ok(env.clone());
+        }
+        let env = Scope::child(self.root.parent.clone()); // sees only the builtins
+        self.modules.insert(full.clone(), env.clone()); // before running: stops cycles
+        if let Err(e) = self.run_file(&full, env.clone()) {
+            self.modules.remove(&full);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        Ok(env)
     }
 
     fn block(&mut self, body: &[Stmt]) -> Result<Option<Value>, Signal> {
@@ -285,8 +321,8 @@ impl Interpreter {
             Stmt::Expr(e) => return Ok(Some(self.eval(e)?)),
             Stmt::At(line, inner) => {
                 return match self.exec(inner) {
-                    Err(Signal::Error(e)) if !e.starts_with("line ") => {
-                        Err(Signal::Error(format!("line {line}: {e}")))
+                    Err(Signal::Error(e)) if !e.contains(LOCATED) => {
+                        Err(Signal::Error(format!("line {line}: {LOCATED}{e}")))
                     }
                     other => other,
                 };
@@ -326,8 +362,12 @@ impl Interpreter {
                     self.scoped(other)?;
                 }
             }
-            Stmt::Import(path) => {
+            Stmt::Import(path, None) => {
                 self.load(Path::new(path))?;
+            }
+            Stmt::Import(path, Some(alias)) => {
+                let module = self.module(Path::new(path))?;
+                self.env.declare(alias, Value::Module(module), true)?;
             }
             Stmt::Throw(e) => return Err(Signal::Error(self.eval(e)?.to_string())),
             Stmt::Try(body, name, handler) => {
@@ -335,10 +375,7 @@ impl Interpreter {
                 match self.within(env, body) {
                     Err(Signal::Error(e)) => {
                         // the caught message has no "line N: " prefix
-                        let message = e
-                            .strip_prefix("line ")
-                            .and_then(|rest| rest.split_once(": "))
-                            .map_or(e.as_str(), |(_, m)| m);
+                        let message = e.split_once(LOCATED).map_or(e.as_str(), |(_, m)| m);
                         let env = Scope::child(Some(self.env.clone()));
                         env.declare(name, Value::Str(message.to_string()), false)?;
                         self.within(env, handler)?;
@@ -412,13 +449,16 @@ impl Interpreter {
             return Err(format!("{name} expects one function"));
         };
         let items = array.borrow().clone(); // the callback may change the array
-        let with_index = matches!(callback, Value::Function(f) if f.params.len() == 2);
+        // how many of (item, index) the callback takes
+        let arity = match callback {
+            Value::Function(f) if f.params.len() <= 2 => f.params.len(),
+            Value::Builtin(_) | Value::Method(..) => 1,
+            other => return Err(format!("{name}: '{other}' is not a valid callback")),
+        };
         let mut out = Vec::new();
         for (i, item) in items.into_iter().enumerate() {
-            let mut call_args = vec![item.clone()];
-            if with_index {
-                call_args.push(Value::Number(i as f64));
-            }
+            let mut call_args = vec![item.clone(), Value::Number(i as f64)];
+            call_args.truncate(arity);
             let result = self.call(callback.clone(), call_args)?;
             match name {
                 "map" => out.push(result),
@@ -436,7 +476,7 @@ impl Interpreter {
             Expr::Str(s) => Str(s.clone()),
             Expr::Bool(b) => Bool(*b),
             Expr::Null => Value::Null,
-            Expr::Var(n) => self.env.get(n).ok_or(format!("'{n}' is not defined"))?,
+            Expr::Var(n) => self.env.get(n).ok_or_else(|| format!("'{n}' is not defined"))?,
             Expr::Assign(name, value) => {
                 let v = self.eval(value)?;
                 self.env.assign(name, v.clone())?;
@@ -471,10 +511,13 @@ impl Interpreter {
             }
             Expr::SetIndex(target, index, op, value) => {
                 let (target, key) = (self.eval(target)?, self.eval(index)?);
-                let mut v = self.eval(value)?;
-                if let Some(op) = op {
-                    v = binary(op, get(&target, &key)?, v)?;
-                }
+                let v = match op {
+                    Some(op) => {
+                        let old = get(&target, &key)?;
+                        binary(op, old, self.eval(value)?)?
+                    }
+                    None => self.eval(value)?,
+                };
                 set(&target, &key, v.clone())?;
                 v
             }
@@ -482,6 +525,12 @@ impl Interpreter {
                 (Value::Array(a), "length") => Number(a.borrow().len() as f64),
                 (Str(s), "length") => Number(s.chars().count() as f64),
                 (v @ Value::Object(_), name) => get(&v, &Str(name.into()))?,
+                (Value::Module(env), name) => env
+                    .vars
+                    .borrow()
+                    .get(name)
+                    .map(|(v, _)| v.clone())
+                    .ok_or_else(|| format!("module has no '{name}'"))?,
                 (v, name) => {
                     let found = METHODS.iter().find(|(array, m)| {
                         *m == name && matches!((&v, array), (Value::Array(_), true) | (Str(_), false))
@@ -502,7 +551,7 @@ impl Interpreter {
             Expr::Update(target, op, prefix) => {
                 let (old, new) = match &**target {
                     Expr::Var(name) => {
-                        let old = self.env.get(name).ok_or(format!("'{name}' is not defined"))?;
+                        let old = self.env.get(name).ok_or_else(|| format!("'{name}' is not defined"))?;
                         let new = step_number(op, &old)?;
                         self.env.assign(name, new.clone())?;
                         (old, new)
@@ -575,9 +624,9 @@ fn get(target: &Value, key: &Value) -> Result<Value, String> {
 fn set(target: &Value, key: &Value, value: Value) -> Result<(), String> {
     match (target, key) {
         (Value::Array(a), _) => {
-            let mut a = a.borrow_mut();
-            let i = position(key, a.len())?;
-            a[i] = value;
+            let len = a.borrow().len();
+            let i = position(key, len)?;
+            a.borrow_mut()[i] = value;
         }
         (Value::Object(o), Value::Str(k)) => {
             let mut o = o.borrow_mut();
@@ -805,6 +854,40 @@ mod tests {
         let src = "let n = 2; `n=${n}, next=${n + 1}, ${ {a: \"}\"}.a }`;";
         assert_eq!(run(src).unwrap(), Some(Value::Str("n=2, next=3, }".into())));
         assert!(run("`abc").is_err());
+    }
+
+    #[test]
+    fn modules_do_not_clash() {
+        let dir = std::env::temp_dir().join(format!("nova-mod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.nova"), "function name() { return \"a\"; }").unwrap();
+        std::fs::write(dir.join("b.nv"), "function name() { return \"b\"; }").unwrap();
+        std::fs::write(
+            dir.join("main.nova"),
+            "import \"a\" as a; import \"b\" as b; a.name() + b.name();",
+        )
+        .unwrap();
+        let result = Interpreter::default().load(&dir.join("main")).unwrap();
+        assert_eq!(result, Some(Value::Str("ab".into())));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn string(src: &str) -> String {
+        let program = crate::parser::compile(src).unwrap();
+        match Interpreter::default().run(&program) {
+            Ok(Some(v)) => v.to_string(),
+            other => panic!("expected a value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn review_regressions() {
+        // used to panic with BorrowError
+        assert_eq!(string("let m = \"\"; let a = []; try { a[a] = 1; } catch (e) { m = \"caught\"; } m;"), "caught");
+        assert_eq!(string("let x = 1; x += (x = 5); let a = [1]; a[0] += (a[0] = 5); x * 10 + a[0];"), "66");
+        assert_eq!(string("let m = \"\"; try { throw \"line 7: contoh\"; } catch (e) { m = e; } m;"), "line 7: contoh");
+        assert!(run("[].map(42);").is_err());
+        assert_eq!(string("let n = 0; [1, 2].forEach(() => n++); n;"), "2");
     }
 
     #[test]
