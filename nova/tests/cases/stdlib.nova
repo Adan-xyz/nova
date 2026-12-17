@@ -1,0 +1,5 @@
+print(Math.floor(3.7), Math.ceil(3.2), Math.round(2.5));
+print(Math.abs(0 - 4), Math.sqrt(16), Math.pow(2, 10));
+print(Math.min(3, 1, 2), Math.max(3, 1, 2));
+let r = Math.random();
+print(r >= 0 && r < 1, now() > 0, args.length);

@@ -202,8 +202,25 @@ pub struct Interpreter {
 impl Default for Interpreter {
     fn default() -> Self {
         let builtins = Scope::child(None);
-        for name in ["print", "input", "num", "readFile", "writeFile"] {
+        for name in ["print", "input", "num", "readFile", "writeFile", "now"] {
             builtins.vars.borrow_mut().insert(name.into(), (Value::Builtin(name), true));
+        }
+        let mut math: Vec<(String, Value)> = ["floor", "ceil", "round", "abs", "sqrt", "pow", "min", "max", "random"]
+            .into_iter()
+            .map(|name| (name.to_string(), Value::Builtin(name)))
+            .collect();
+        math.push(("PI".into(), Value::Number(std::f64::consts::PI)));
+        let http = [("get", "httpGet"), ("post", "httpPost")]
+            .map(|(key, id)| (key.to_string(), Value::Builtin(id)));
+        let json = [("parse", "jsonParse"), ("stringify", "jsonStringify")]
+            .map(|(key, id)| (key.to_string(), Value::Builtin(id)));
+        for (name, value) in [
+            ("JSON", Value::Object(Rc::new(RefCell::new(json.to_vec())))),
+            ("http", Value::Object(Rc::new(RefCell::new(http.to_vec())))),
+            ("Math", Value::Object(Rc::new(RefCell::new(math)))),
+            ("args", Value::Array(Rc::default())),
+        ] {
+            builtins.vars.borrow_mut().insert(name.into(), (value, true));
         }
         let globals = Scope::child(Some(builtins));
         Interpreter {
@@ -226,6 +243,15 @@ impl Interpreter {
             Err(Signal::Error(e)) => Err(e),
             Err(Signal::Return(_)) => Err("'return' outside a function".into()),
             Err(Signal::Break | Signal::Continue) => Err("'break'/'continue' outside a loop".into()),
+        }
+    }
+
+    /// The words after the file name on the command line.
+    pub fn set_args(&mut self, args: Vec<String>) {
+        let list = args.into_iter().map(Value::Str).collect();
+        if let Some(builtins) = &self.root.parent {
+            let value = Value::Array(Rc::new(RefCell::new(list)));
+            builtins.vars.borrow_mut().insert("args".into(), (value, true));
         }
     }
 
@@ -690,6 +716,74 @@ fn method(receiver: Value, name: &str, args: Vec<Value>) -> Result<Value, String
     })
 }
 
+fn math(name: &str, args: &[Value]) -> Result<Value, String> {
+    let mut n = Vec::with_capacity(args.len());
+    for a in args {
+        match a {
+            Value::Number(x) => n.push(*x),
+            other => return Err(format!("Math.{name}: '{other}' is not a number")),
+        }
+    }
+    Ok(Value::Number(match (name, n.as_slice()) {
+        ("floor", [x]) => x.floor(),
+        ("ceil", [x]) => x.ceil(),
+        ("round", [x]) => (x + 0.5).floor(), // like JS
+        ("abs", [x]) => x.abs(),
+        ("sqrt", [x]) => x.sqrt(),
+        ("pow", [x, y]) => x.powf(*y),
+        ("min", [first, rest @ ..]) => rest.iter().fold(*first, |a, b| a.min(*b)),
+        ("max", [first, rest @ ..]) => rest.iter().fold(*first, |a, b| a.max(*b)),
+        ("random", []) => random(),
+        _ => return Err(format!("Math.{name}: wrong number of arguments")),
+    }))
+}
+
+// xorshift, seeded from the clock: fine for games, not for secrets
+fn random() -> f64 {
+    use std::cell::Cell;
+    thread_local!(static SEED: Cell<u64> = Cell::new(
+        std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.as_nanos() as u64) | 1
+    ));
+    SEED.with(|seed| {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    })
+}
+
+// Uses the `curl` program, so the interpreter needs no crates.
+// body: (text, content type) turns the request into a POST
+fn request(url: &str, body: Option<(&str, &str)>) -> Result<Value, String> {
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--silent", "--show-error", "--location", "--globoff", "--max-time", "30"])
+        // web addresses only: no file:// or other protocols, also after redirects
+        .args(["--proto", "=http,https", "--proto-redir", "=http,https"])
+        .args(["--write-out", "\n%{http_code}"]);
+    if let Some((text, kind)) = body {
+        // --data-raw never treats a leading '@' as a file name
+        curl.arg("--header").arg(format!("Content-Type: {kind}")).arg("--data-raw").arg(text);
+    }
+    let out = curl
+        .arg("--url")
+        .arg(url)
+        .output()
+        .map_err(|e| format!("http: cannot run curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("http: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (content, status) = text.rsplit_once('\n').ok_or("http: no response")?;
+    let status: f64 = status.parse().map_err(|_| "http: bad status".to_string())?;
+    let fields = vec![
+        ("status".to_string(), Value::Number(status)),
+        ("body".to_string(), Value::Str(content.to_string())),
+    ];
+    Ok(Value::Object(Rc::new(RefCell::new(fields))))
+}
+
 fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
     let text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
     match name {
@@ -716,6 +810,28 @@ fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
                 .map_err(|e| format!("writeFile: {path}: {e}")),
             _ => Err("writeFile expects (path, content)".into()),
         },
+        "httpGet" => match args.as_slice() {
+            [Value::Str(url)] => request(url, None),
+            _ => Err("http.get expects (url)".into()),
+        },
+        "httpPost" => match args.as_slice() {
+            [Value::Str(url), body] => request(url, Some((&body.to_string(), "application/json"))),
+            [Value::Str(url), body, Value::Str(kind)] => request(url, Some((&body.to_string(), kind))),
+            _ => Err("http.post expects (url, body, contentType)".into()),
+        },
+        "jsonParse" => match args.as_slice() {
+            [Value::Str(text)] => crate::json::parse(text),
+            _ => Err("JSON.parse expects a string".into()),
+        },
+        "jsonStringify" => match args.as_slice() {
+            [value] => crate::json::stringify(value).map(Value::Str),
+            _ => Err("JSON.stringify expects one value".into()),
+        },
+        "now" => {
+            let elapsed = std::time::UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?;
+            Ok(Value::Number(elapsed.as_millis() as f64))
+        }
+        "floor" | "ceil" | "round" | "abs" | "sqrt" | "pow" | "min" | "max" | "random" => math(name, &args),
         _ => text
             .trim()
             .parse()
@@ -888,6 +1004,12 @@ mod tests {
         assert_eq!(string("let m = \"\"; try { throw \"line 7: contoh\"; } catch (e) { m = e; } m;"), "line 7: contoh");
         assert!(run("[].map(42);").is_err());
         assert_eq!(string("let n = 0; [1, 2].forEach(() => n++); n;"), "2");
+    }
+
+    #[test]
+    fn http_only_speaks_http() {
+        assert!(run("http.get(\"file:///etc/hosts\");").is_err());
+        assert!(run("http.get(1);").is_err());
     }
 
     #[test]

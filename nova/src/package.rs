@@ -171,6 +171,49 @@ pub fn update(root: &Path) -> Result<(), String> {
     resolve_with(root, &PathBuf::from(home).join(".nova/git"), true).map(|_| ())
 }
 
+/// `nova add <url or folder> [tag]`: writes the dependency and fetches it.
+/// Returns the name to use in `import`.
+pub fn add(root: &Path, spec: &str, tag: Option<&str>) -> Result<String, String> {
+    let is_git = spec.contains("://") || spec.starts_with("git@");
+    let name = spec
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".git")
+        .to_string();
+    let bad = |s: &str| s.contains(['"', '\n', ',', '}']);
+    if name.is_empty() || name.starts_with('.') || name.contains(['=', '#', '[', ' ']) {
+        return Err(format!("cannot take a package name from '{spec}'"));
+    }
+    if bad(spec) || tag.is_some_and(bad) {
+        return Err("the url and tag cannot contain quotes, commas, '}' or new lines".into());
+    }
+    let entry = match (is_git, tag) {
+        (true, Some(tag)) => format!("{name} = {{ git = \"{spec}\", tag = \"{tag}\" }}"),
+        (true, None) => format!("{name} = {{ git = \"{spec}\" }}"),
+        (false, None) => format!("{name} = {{ path = \"{spec}\" }}"),
+        (false, Some(_)) => return Err("a tag only works with a git url".into()),
+    };
+
+    if read(root)?.deps.iter().any(|(n, _)| *n == name) {
+        return Err(format!("'{name}' is already a dependency"));
+    }
+    let file = root.join(MANIFEST);
+    let old = fs::read_to_string(&file).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let mut lines: Vec<&str> = old.lines().collect();
+    match lines.iter().position(|l| l.trim() == "[dependencies]") {
+        Some(at) => lines.insert(at + 1, &entry),
+        None => lines.extend(["", "[dependencies]", entry.as_str()]),
+    }
+    fs::write(&file, lines.join("\n") + "\n").map_err(|e| format!("{MANIFEST}: {e}"))?;
+    if let Err(e) = resolve(root) {
+        fs::write(&file, &old).ok(); // undo: the dependency does not work
+        return Err(e);
+    }
+    Ok(name)
+}
+
 fn resolve_with(root: &Path, cache: &Path, fresh: bool) -> Result<(PathBuf, HashMap<String, PathBuf>), String> {
     let project = read(root).map_err(|e| format!("{e} (run `nova init` first)"))?;
     let pins = if fresh { HashMap::new() } else { locked(root) };
@@ -249,6 +292,20 @@ mod tests {
         git(&["-C", r, "add", "."]).unwrap();
         git(&["-C", r, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
             "commit", "--quiet", "-m", "x"]).unwrap();
+    }
+
+    #[test]
+    fn add_writes_or_undoes() {
+        let base = temp("add");
+        let app = base.join("app");
+        package(&app, "", "");
+        package(&base.join("math"), "", "");
+        assert_eq!(add(&app, "../math", None).unwrap(), "math");
+        assert!(add(&app, "../math", None).is_err()); // twice
+        let before = fs::read_to_string(app.join(MANIFEST)).unwrap();
+        assert!(add(&app, "../missing", None).is_err());
+        assert_eq!(fs::read_to_string(app.join(MANIFEST)).unwrap(), before);
+        fs::remove_dir_all(base).ok();
     }
 
     #[test]

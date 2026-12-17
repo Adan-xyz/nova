@@ -1,0 +1,7 @@
+let res = http.get("https://api.github.com/repos/rust-lang/rust");
+if (res.status == 200) {
+  let repo = JSON.parse(res.body);
+  print(repo.full_name, repo.stargazers_count);
+} else {
+  print("status", res.status);
+}

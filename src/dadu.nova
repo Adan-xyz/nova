@@ -1,0 +1,2 @@
+for (let i = 0; i < args.length; i++) print("arg:", args[i]);
+print("dadu:", Math.floor(Math.random() * 6) + 1);

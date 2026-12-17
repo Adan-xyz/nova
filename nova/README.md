@@ -40,7 +40,10 @@ for (let i = 0; i < 10; i += 1) {
 - Fungsi: rekursi, closure, fungsi anonim, `=>`
 - Error: `throw`, `try`/`catch`
 - Modul: `import "file.nova";`
-- Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`
+- Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`, `now` (milidetik), `args`
+- `http.get(url)`, `http.post(url, body, contentType)`: hasilnya `{status, body}`; butuh `curl`
+- `JSON.parse(text)`, `JSON.stringify(value)`
+- `Math`: `floor`, `ceil`, `round`, `abs`, `sqrt`, `pow`, `min`, `max`, `random`, `PI`
 - Array: `length`, `push`, `pop`, `splice(start, count)`, `join`, `includes`, `indexOf`, `map`, `filter`, `forEach`
 - Template literal: `` `Halo ${nama}` ``
 - String: `length`, `split`, `trim`, `includes`, `toUpperCase`, `toLowerCase`

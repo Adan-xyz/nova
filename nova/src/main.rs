@@ -1,4 +1,5 @@
 mod interpreter;
+mod json;
 mod lexer;
 mod package;
 mod parser;
@@ -47,6 +48,15 @@ fn update() -> Result<(), String> {
     Ok(())
 }
 
+fn add() -> Result<(), String> {
+    let mut args = std::env::args().skip(2);
+    let spec = args.next().ok_or("usage: nova add <git url or folder> [tag]")?;
+    let tag = args.next();
+    let name = package::add(Path::new("."), &spec, tag.as_deref())?;
+    println!("added. Use it with: import \"{name}\" as <alias>;");
+    Ok(())
+}
+
 fn init() -> Result<(), String> {
     if Path::new(MANIFEST).exists() {
         return Err(format!("{MANIFEST} already exists"));
@@ -69,6 +79,7 @@ fn init() -> Result<(), String> {
 
 fn main() {
     let mut it = Interpreter::default();
+    it.set_args(std::env::args().skip(2).collect());
     if let Some(arg) = std::env::args().nth(1) {
         let result = match arg.as_str() {
             "init" => init(),
@@ -77,6 +88,7 @@ fn main() {
                 run_file(&mut it, &main)
             }),
             "update" => update(),
+            "add" => add(),
             path => run_file(&mut it, Path::new(path)),
         };
         if let Err(e) = result {

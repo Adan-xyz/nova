@@ -1,0 +1,3 @@
+Moona 2
+{"name":"Moona","tags":["a","b"],"age":25}
+JSON.stringify: too deep, or a value contains itself
