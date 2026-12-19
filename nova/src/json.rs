@@ -167,7 +167,11 @@ impl Parser {
             "false" => Ok(Value::Bool(false)),
             "null" => Ok(Value::Null),
             w if w.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {
-                w.parse().map(Value::Number).map_err(|_| self.error("bad number"))
+                if valid_number(w) {
+                    w.parse().map(Value::Number).map_err(|_| self.error("bad number"))
+                } else {
+                    Err(self.error("bad number"))
+                }
             }
             _ => Err(self.error("unexpected character")),
         }
@@ -213,6 +217,41 @@ impl Parser {
     }
 }
 
+// -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?  as JSON defines it
+fn valid_number(w: &str) -> bool {
+    let b = w.as_bytes();
+    let digits = |mut i: usize| {
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        (i > start).then_some(i)
+    };
+    let mut i = usize::from(b.first() == Some(&b'-'));
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => i = digits(i).unwrap_or(i),
+        _ => return false,
+    }
+    if b.get(i) == Some(&b'.') {
+        match digits(i + 1) {
+            Some(end) => i = end,
+            None => return false,
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        match digits(i) {
+            Some(end) => i = end,
+            None => return false,
+        }
+    }
+    i == b.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +269,11 @@ mod tests {
             assert!(parse(text).is_err(), "{text}");
         }
         assert!(parse(&"[".repeat(100_000)).is_err());
+        for text in ["01", "1.", "-.5", "1e", "+1", "--1"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+        for text in ["0", "-0.5", "10", "1e5", "2.5E-3"] {
+            assert!(parse(text).is_ok(), "{text}");
+        }
     }
 }

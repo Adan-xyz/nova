@@ -21,8 +21,10 @@ fn nova_programs() {
         // stdout first, then any error message
         let actual = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
         let expected = fs::read_to_string(path.with_extension("out")).unwrap();
-        if actual != expected.as_str() {
-            failures += &format!("\n== {file:?}\n-- expected:\n{expected}-- got:\n{actual}");
+        // a program that ends with an error exits with 1
+        let code = i32::from(expected.starts_with("error:") || expected.contains("\nerror: "));
+        if actual != expected.as_str() || out.status.code() != Some(code) {
+            failures += &format!("\n== {file:?}\n-- expected:\n{expected}-- got (exit code {:?}):\n{actual}", out.status.code());
         }
     }
     assert!(count > 0, "no test programs found");

@@ -3,5 +3,4 @@ version = "0.1.0"
 main = "src/main.nova"
 
 [dependencies]
-math = { path = "../math" }
 sapa = { git = "https://github.com/Adan-xyz/sapa" }

@@ -1,0 +1,8 @@
+function f(n) {
+  if (n == 0) return 0;
+  return 1 + f(n - 1);
+}
+
+try { print(f(300)); } catch (e) { print(e); }
+try { print(f(5000)); } catch (e) { print(e); }
+print("lanjut");

@@ -1,0 +1,2 @@
+import "m2/bad" as b;
+b.boom();

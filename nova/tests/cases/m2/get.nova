@@ -1,0 +1,4 @@
+function version() {
+  import "config" as c;
+  return c.label;
+}

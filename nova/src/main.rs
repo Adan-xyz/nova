@@ -77,7 +77,20 @@ fn init() -> Result<(), String> {
     Ok(())
 }
 
+// A big stack, so deep recursion in Nova ends in a Nova error
+// instead of crashing the interpreter.
 fn main() {
+    let child = std::thread::Builder::new().stack_size(256 * 1024 * 1024).spawn(real_main);
+    let finished = match child {
+        Ok(handle) => handle.join().is_ok(),
+        Err(_) => false,
+    };
+    if !finished {
+        std::process::exit(101);
+    }
+}
+
+fn real_main() {
     let mut it = Interpreter::default();
     it.set_args(std::env::args().skip(2).collect());
     if let Some(arg) = std::env::args().nth(1) {

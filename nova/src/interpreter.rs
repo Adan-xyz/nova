@@ -31,7 +31,16 @@ type Array = Rc<RefCell<Vec<Value>>>;
 // a Vec keeps properties in insertion order
 type Object = Rc<RefCell<Vec<(String, Value)>>>;
 
+// Where a piece of code was written: relative imports, the top scope
+// and error messages follow the code, not whoever calls it.
+pub struct Origin {
+    base: PathBuf,
+    root: Env,
+    file: String,
+}
+
 pub struct Function {
+    origin: Rc<Origin>,
     name: String,
     params: Vec<String>,
     body: Rc<Vec<Stmt>>,
@@ -162,6 +171,16 @@ impl Scope {
     }
 }
 
+// Runtime errors already say which file and line; others (a missing
+// file, a syntax error) get the name of the file they came from.
+fn locate_error(path: &Path, e: String) -> String {
+    if e.contains(LOCATED) {
+        e
+    } else {
+        format!("{}: {e}", path.display())
+    }
+}
+
 // Only declarations need a scope of their own
 fn declares(stmt: &Stmt) -> bool {
     match stmt {
@@ -188,11 +207,8 @@ impl From<String> for Signal {
 pub struct Interpreter {
     env: Env,
     depth: usize,
-    // top scope of the file being run
-    root: Env,
+    origin: Rc<Origin>,
     modules: HashMap<PathBuf, Env>,
-    // folder that relative imports start from
-    base: PathBuf,
     // files already included, per top scope
     imported: HashSet<(usize, PathBuf)>,
     // dependency name -> its main file, filled by `nova run`
@@ -226,9 +242,8 @@ impl Default for Interpreter {
         Interpreter {
             env: globals.clone(),
             depth: 0,
-            root: globals,
+            origin: Rc::new(Origin { base: PathBuf::new(), root: globals, file: String::new() }),
             modules: HashMap::new(),
-            base: PathBuf::new(),
             imported: HashSet::new(),
             deps: HashMap::new(),
         }
@@ -249,14 +264,14 @@ impl Interpreter {
     /// The words after the file name on the command line.
     pub fn set_args(&mut self, args: Vec<String>) {
         let list = args.into_iter().map(Value::Str).collect();
-        if let Some(builtins) = &self.root.parent {
+        if let Some(builtins) = &self.origin.root.parent {
             let value = Value::Array(Rc::new(RefCell::new(list)));
             builtins.vars.borrow_mut().insert("args".into(), (value, true));
         }
     }
 
     fn locate(&self, path: &Path) -> Result<PathBuf, String> {
-        let mut target = self.base.join(path);
+        let mut target = self.origin.base.join(path);
         // no extension given: try .nova, then .nv
         if target.extension().is_none() {
             if let Some(found) = ["nova", "nv"]
@@ -275,32 +290,38 @@ impl Interpreter {
 
     // Runs the file with `root` as its top scope
     fn run_file(&mut self, full: &Path, root: Env) -> Result<Option<Value>, String> {
-        let folder = full.parent().map(Path::to_path_buf).unwrap_or_default();
-        let base = std::mem::replace(&mut self.base, folder);
-        let env = std::mem::replace(&mut self.env, root.clone());
-        let previous = std::mem::replace(&mut self.root, root);
+        let origin = Origin {
+            base: full.parent().map(Path::to_path_buf).unwrap_or_default(),
+            root: root.clone(),
+            file: full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        let previous = std::mem::replace(&mut self.origin, Rc::new(origin));
+        let env = std::mem::replace(&mut self.env, root);
         let result = std::fs::read_to_string(full)
             .map_err(|e| e.to_string())
             .and_then(|src| compile(&src))
             .and_then(|program| self.run(&program));
-        self.base = base;
+        self.origin = previous;
         self.env = env;
-        self.root = previous;
         result
     }
 
     /// `import "x";` and the main file: names land in the current top scope.
     pub fn load(&mut self, path: &Path) -> Result<Option<Value>, String> {
         let full = self.locate(path)?;
-        let key = (Rc::as_ptr(&self.root) as usize, full.clone());
+        let key = (Rc::as_ptr(&self.origin.root) as usize, full.clone());
         if !self.imported.insert(key.clone()) {
             return Ok(None);
         }
-        let result = self.run_file(&full, self.root.clone());
+        let root = self.origin.root.clone();
+        let before: HashSet<String> = root.vars.borrow().keys().cloned().collect();
+        let result = self.run_file(&full, root.clone());
         if result.is_err() {
-            self.imported.remove(&key); // allow a retry in the REPL
+            // a failed import leaves nothing behind, so it can be retried
+            self.imported.remove(&key);
+            root.vars.borrow_mut().retain(|name, _| before.contains(name));
         }
-        result.map_err(|e| format!("{}: {e}", path.display()))
+        result.map_err(|e| locate_error(path, e))
     }
 
     // `import "x" as y;`: the file gets a top scope of its own
@@ -309,11 +330,11 @@ impl Interpreter {
         if let Some(env) = self.modules.get(&full) {
             return Ok(env.clone());
         }
-        let env = Scope::child(self.root.parent.clone()); // sees only the builtins
+        let env = Scope::child(self.origin.root.parent.clone()); // sees only the builtins
         self.modules.insert(full.clone(), env.clone()); // before running: stops cycles
         if let Err(e) = self.run_file(&full, env.clone()) {
             self.modules.remove(&full);
-            return Err(format!("{}: {e}", path.display()));
+            return Err(locate_error(path, e));
         }
         Ok(env)
     }
@@ -348,7 +369,13 @@ impl Interpreter {
             Stmt::At(line, inner) => {
                 return match self.exec(inner) {
                     Err(Signal::Error(e)) if !e.contains(LOCATED) => {
-                        Err(Signal::Error(format!("line {line}: {LOCATED}{e}")))
+                        let file = &self.origin.file;
+                        let place = if file.is_empty() {
+                            format!("line {line}")
+                        } else {
+                            format!("{file}: line {line}")
+                        };
+                        Err(Signal::Error(format!("{place}: {LOCATED}{e}")))
                     }
                     other => other,
                 };
@@ -359,6 +386,7 @@ impl Interpreter {
             }
             Stmt::Function { name, params, body } => {
                 let func = Function {
+                    origin: self.origin.clone(),
                     name: name.clone(),
                     params: params.clone(),
                     body: body.clone(),
@@ -395,7 +423,11 @@ impl Interpreter {
                 let module = self.module(Path::new(path))?;
                 self.env.declare(alias, Value::Module(module), true)?;
             }
-            Stmt::Throw(e) => return Err(Signal::Error(self.eval(e)?.to_string())),
+            // the marker must never come from user text
+            Stmt::Throw(e) => {
+                let text = self.eval(e)?.to_string();
+                return Err(Signal::Error(text.replace(LOCATED, "")));
+            }
             Stmt::Try(body, name, handler) => {
                 let env = Scope::child(Some(self.env.clone()));
                 match self.within(env, body) {
@@ -458,9 +490,15 @@ impl Interpreter {
         for (p, a) in func.params.iter().zip(args) {
             env.declare(p, a, false)?;
         }
+        // run the body as the file that defined it
+        let caller = (!Rc::ptr_eq(&self.origin, &func.origin))
+            .then(|| std::mem::replace(&mut self.origin, func.origin.clone()));
         self.depth += 1;
         let result = self.within(env, &func.body);
         self.depth -= 1;
+        if let Some(caller) = caller {
+            self.origin = caller;
+        }
         match result {
             Ok(()) => Ok(Value::Null),
             Err(Signal::Return(v)) => Ok(v),
@@ -594,6 +632,7 @@ impl Interpreter {
                 if *prefix { new } else { old }
             }
             Expr::Function(params, body) => Value::Function(Rc::new(Function {
+                origin: self.origin.clone(),
                 name: "anonymous".into(),
                 params: params.clone(),
                 body: body.clone(),
@@ -754,6 +793,13 @@ fn random() -> f64 {
     })
 }
 
+fn post_body(body: &Value) -> Result<String, String> {
+    match body {
+        Value::Object(_) | Value::Array(_) => crate::json::stringify(body),
+        other => Ok(other.to_string()),
+    }
+}
+
 // Uses the `curl` program, so the interpreter needs no crates.
 // body: (text, content type) turns the request into a POST
 fn request(url: &str, body: Option<(&str, &str)>) -> Result<Value, String> {
@@ -814,9 +860,10 @@ fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
             [Value::Str(url)] => request(url, None),
             _ => Err("http.get expects (url)".into()),
         },
+        // objects and arrays are sent as JSON
         "httpPost" => match args.as_slice() {
-            [Value::Str(url), body] => request(url, Some((&body.to_string(), "application/json"))),
-            [Value::Str(url), body, Value::Str(kind)] => request(url, Some((&body.to_string(), kind))),
+            [Value::Str(url), body] => request(url, Some((&post_body(body)?, "application/json"))),
+            [Value::Str(url), body, Value::Str(kind)] => request(url, Some((&post_body(body)?, kind))),
             _ => Err("http.post expects (url, body, contentType)".into()),
         },
         "jsonParse" => match args.as_slice() {
@@ -1010,6 +1057,20 @@ mod tests {
     fn http_only_speaks_http() {
         assert!(run("http.get(\"file:///etc/hosts\");").is_err());
         assert!(run("http.get(1);").is_err());
+    }
+
+    #[test]
+    fn failed_import_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("nova-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.nova"), "let a = 0; throw \"boom\";").unwrap();
+        std::fs::write(dir.join("main.nova"), "import \"bad\";").unwrap();
+        let mut it = Interpreter::default();
+        for _ in 0..2 {
+            let e = it.load(&dir.join("main")).unwrap_err();
+            assert!(e.contains("boom") && !e.contains("already"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
