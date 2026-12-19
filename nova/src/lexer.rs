@@ -52,11 +52,6 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     lex_positions(src).map(|(tokens, _, _)| tokens)
 }
 
-#[cfg(test)]
-pub fn lex_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
-    lex_positions(src).map(|(tokens, lines, _)| (tokens, lines))
-}
-
 // Also returns the line and column of every token
 pub fn lex_positions(src: &str) -> Result<(Vec<Token>, Vec<usize>, Vec<usize>), String> {
     let c: Vec<char> = src.chars().collect();
@@ -181,6 +176,18 @@ mod tests {
             Token::Let, Token::Ident("x".into()), Token::Op("="),
             Token::Number(1.5), Token::Op(";"), Token::Eof,
         ]);
+    }
+
+    #[test]
+    fn urls_in_strings_are_not_comments() {
+        let tokens = lex("print(\"https://a.b/c\"); // https://ignored.example").unwrap();
+        assert_eq!(tokens, vec![
+            Token::Ident("print".into()), Token::Op("("), Token::Str("https://a.b/c".into()),
+            Token::Op(")"), Token::Op(";"), Token::Eof,
+        ]);
+        let tokens = lex("`https://a.b/${x}/c`").unwrap();
+        assert!(tokens.contains(&Token::Str("https://a.b/".into())));
+        assert!(tokens.contains(&Token::Str("/c".into())));
     }
 
     #[test]

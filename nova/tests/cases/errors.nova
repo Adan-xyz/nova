@@ -1,7 +1,7 @@
-try { throw "boom"; } catch (e) { print(e); }
-try { missing; } catch (e) { print(e); }
+try { throw "boom"; } catch (e) { print(e.message); }
+try { missing; } catch (e) { print(e.message); }
 let list = [1];
-try { list[5]; } catch (e) { print(e); }
+try { list[5]; } catch (e) { print(e.message); }
 const c = 1;
-try { c = 2; } catch (e) { print(e); }
+try { c = 2; } catch (e) { print(e.message); }
 print(nope);

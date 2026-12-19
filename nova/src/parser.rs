@@ -42,12 +42,14 @@ pub enum Stmt {
     Try(Vec<Stmt>, String, Vec<Stmt>),
     Function { name: String, params: Vec<String>, body: Rc<Vec<Stmt>> },
     Return(Option<Expr>),
-    At(usize, Box<Stmt>),
+    // line, column, statement
+    At(usize, usize, Box<Stmt>),
 }
 
 struct Parser<'a> {
     tokens: &'a [Token],
     lines: &'a [usize],
+    cols: &'a [usize],
     pos: usize,
     // functions parsed so far, to spot closures inside a loop
     functions: usize,
@@ -140,11 +142,11 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Stmt, String> {
-        let line = self.lines.get(self.pos).copied();
+        let at = (self.lines.get(self.pos).copied(), self.cols.get(self.pos).copied());
         let stmt = self.plain_statement()?;
-        Ok(match line {
-            Some(line) => Stmt::At(line, Box::new(stmt)),
-            None => stmt,
+        Ok(match at {
+            (Some(line), Some(col)) => Stmt::At(line, col, Box::new(stmt)),
+            _ => stmt,
         })
     }
 
@@ -437,16 +439,11 @@ pub fn compile(src: &str) -> Result<Vec<Stmt>, String> {
 
 #[cfg(test)]
 pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>, String> {
-    parse_lines(tokens, &[])
-}
-
-#[cfg(test)]
-pub fn parse_lines(tokens: &[Token], lines: &[usize]) -> Result<Vec<Stmt>, String> {
-    parse_positions(tokens, lines, &[])
+    parse_positions(tokens, &[], &[])
 }
 
 fn parse_positions(tokens: &[Token], lines: &[usize], cols: &[usize]) -> Result<Vec<Stmt>, String> {
-    let mut p = Parser { tokens, lines, pos: 0, functions: 0 };
+    let mut p = Parser { tokens, lines, cols, pos: 0, functions: 0 };
     let mut out = Vec::new();
     loop {
         while p.eat(";") {}

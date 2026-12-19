@@ -4,4 +4,4 @@ data.age = 25;
 print(JSON.stringify(data));
 let a = [];
 a.push(a);
-try { JSON.stringify(a); } catch (e) { print(e); }
+try { JSON.stringify(a); } catch (e) { print(e.message); }

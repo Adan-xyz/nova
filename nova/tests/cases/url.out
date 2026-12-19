@@ -1,0 +1,6 @@
+https://api.coinbase.com/v2/prices/BTC-USD/spot
+http://a.b/c?x=1&y=2#frag
+https://api.coinbase.com/v2/prices/spot
+https://x.y/z 13
+a // b c // d
+ok

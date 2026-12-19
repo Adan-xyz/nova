@@ -10,11 +10,12 @@ use std::path::Path;
 use std::io::{self, BufRead, Write};
 
 fn execute(it: &mut Interpreter, src: &str) {
-    let result = parser::compile(src).and_then(|p| it.run(&p));
+    it.set_source(src);
+    let result = parser::compile(src).map_err(interpreter::Error::new).and_then(|p| it.run(&p));
     match result {
         Ok(Some(v)) if v != interpreter::Value::Null => println!("{v}"),
         Ok(_) => {}
-        Err(e) => eprintln!("error: {}", e.replace(interpreter::LOCATED, "")),
+        Err(e) => eprintln!("error: {e}"),
     }
 }
 
@@ -33,7 +34,7 @@ fn unfinished(src: &str) -> bool {
 }
 
 fn run_file(it: &mut Interpreter, path: &Path) -> Result<(), String> {
-    if let Some(v) = it.load(path)? {
+    if let Some(v) = it.load(path).map_err(|e| e.to_string())? {
         if v != interpreter::Value::Null {
             println!("{v}");
         }
@@ -105,7 +106,7 @@ fn real_main() {
             path => run_file(&mut it, Path::new(path)),
         };
         if let Err(e) = result {
-            eprintln!("error: {}", e.replace(interpreter::LOCATED, ""));
+            eprintln!("error: {e}");
             std::process::exit(1);
         }
         return;

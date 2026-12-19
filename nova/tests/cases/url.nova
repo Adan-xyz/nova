@@ -1,0 +1,7 @@
+print("https://api.coinbase.com/v2/prices/BTC-USD/spot"); // https://not.printed.com
+print('http://a.b/c?x=1&y=2#frag');
+print(`https://api.coinbase.com/v2/${"prices"}/spot`);
+let u = "https://x.y" + "/z";
+print(u, u.length);
+print("a // b", `c // d`);
+print("ok");

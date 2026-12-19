@@ -1,0 +1,9 @@
+try {
+  let x = 1;
+  missing;
+} catch (e) {
+  print(e.message, e.file, e.line, e.column);
+}
+try { throw "boom"; } catch (e) { print(e.message, e.line); }
+function boom() { throw "deep"; }
+try { boom(); } catch (e) { print(e.message, e.line); }

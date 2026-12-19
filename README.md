@@ -72,7 +72,7 @@ math = { path = "../math" }
 - Operator: aritmetika, perbandingan, logika, `+=` `-=` `*=` `/=`, `++` `--`, ternary `?:`
 - Kontrol: `if`/`else`, `while`, `for`, `break`, `continue`
 - Fungsi: rekursi, closure, fungsi anonim, `=>`
-- Error: `throw`, `try`/`catch`
+- Error: `throw`, `try`/`catch`; error yang tidak ditangkap menampilkan file, baris, kolom, kutipan kode, dan dari mana fungsinya dipanggil
 - Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`, `now()` (milidetik), `args`
 - `Math`: `floor`, `ceil`, `round`, `abs`, `sqrt`, `pow`, `min`, `max`, `random`, `PI`
 - `JSON.parse(teks)`, `JSON.stringify(nilai)`
@@ -84,14 +84,14 @@ math = { path = "../math" }
 
 - `==` sama ketatnya dengan `===`.
 - Indeks array di luar batas menghasilkan error, bukan `undefined`.
-- Nilai yang di-`throw` diterima `catch` sebagai string; `finally` belum ada.
+- `catch (e)` menerima object `{message, file, line, column}`, bukan string yang di-`throw`; `finally` belum ada.
 - Callback fungsi bawaan hanya menerima satu argumen, jadi `[1].map(Math.pow)` gagal; tulis `n => Math.pow(n, 2)`.
 - Kedalaman rekursi dibatasi (500); lebih dari itu menghasilkan error yang bisa ditangkap.
 
 ## Batasan yang diketahui
 
 - Closure yang saling menunjuk dengan scope-nya belum dibebaskan dari memori, jadi pembuatan jutaan closure dalam satu proses akan menaikkan pemakaian RAM.
-- Pesan error runtime baru menyebut baris, belum kolom.
+- Kolom pada error runtime menunjuk awal statement, bukan token yang salah.
 
 ## Struktur
 

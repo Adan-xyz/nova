@@ -9,8 +9,6 @@ use std::{
 };
 
 const MAX_DEPTH: usize = 500;
-// invisible mark between the "line N: " prefix and the message
-pub const LOCATED: char = '\u{1}';
 
 #[derive(Clone)]
 pub enum Value {
@@ -37,6 +35,8 @@ pub struct Origin {
     base: PathBuf,
     root: Env,
     file: String,
+    // the lines of that file, for error messages
+    source: Vec<String>,
 }
 
 pub struct Function {
@@ -171,23 +171,93 @@ impl Scope {
     }
 }
 
-// Runtime errors already say which file and line; others (a missing
-// file, a syntax error) get the name of the file they came from.
-fn locate_error(path: &Path, e: String) -> String {
-    if e.contains(LOCATED) {
+// A missing file or a syntax error has no place yet: name the file it came from.
+fn locate_error(path: &Path, e: Error) -> Error {
+    if e.place.is_some() {
         e
     } else {
-        format!("{}: {e}", path.display())
+        Error { message: format!("{}: {}", path.display(), e.message), ..e }
     }
 }
 
 // Only declarations need a scope of their own
 fn declares(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::At(_, inner) => declares(inner),
+        Stmt::At(_, _, inner) => declares(inner),
         Stmt::Let { .. } | Stmt::Function { .. } | Stmt::Import(_, Some(_)) => true,
         _ => false,
     }
+}
+
+/// Where in the code an error happened
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub snippet: String,
+}
+
+/// An error in a Nova program
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub message: String,
+    pub place: Option<Place>,
+    /// Where the failing code was called from, innermost first
+    pub trace: Vec<(String, usize)>,
+    // call depth at the last step of `trace`
+    depth: usize,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Error { message: message.into(), place: None, trace: Vec::new(), depth: 0 }
+    }
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Error::new(message)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.message)?;
+        let Some(place) = &self.place else { return Ok(()) };
+        let line = place.line.to_string();
+        let pad = " ".repeat(line.len());
+        let file = if place.file.is_empty() { "<input>" } else { &place.file };
+        write!(f, "\n{pad}--> {file}:{}:{}", place.line, place.column)?;
+        if !place.snippet.is_empty() {
+            let spaces = " ".repeat(place.column.saturating_sub(1));
+            write!(f, "\n{pad} |\n{line} | {}\n{pad} | {spaces}^", place.snippet)?;
+        }
+        for (file, line) in &self.trace {
+            let file = if file.is_empty() { "<input>" } else { file };
+            write!(f, "\n{pad} = called from {file}:{line}")?;
+        }
+        Ok(())
+    }
+}
+
+// What `catch (e)` receives
+fn error_value(e: &Error) -> Value {
+    let (file, line, column) = match &e.place {
+        Some(p) => (
+            if p.file.is_empty() { Value::Null } else { Value::Str(p.file.clone()) },
+            Value::Number(p.line as f64),
+            Value::Number(p.column as f64),
+        ),
+        None => (Value::Null, Value::Null, Value::Null),
+    };
+    let props = vec![
+        ("message".to_string(), Value::Str(e.message.clone())),
+        ("file".to_string(), file),
+        ("line".to_string(), line),
+        ("column".to_string(), column),
+    ];
+    Value::Object(Rc::new(RefCell::new(props)))
 }
 
 // Why execution stopped early
@@ -195,11 +265,23 @@ enum Signal {
     Return(Value),
     Break,
     Continue,
-    Error(String),
+    Error(Error),
 }
 
 impl From<String> for Signal {
     fn from(e: String) -> Self {
+        Signal::Error(Error::new(e))
+    }
+}
+
+impl From<&str> for Signal {
+    fn from(e: &str) -> Self {
+        Signal::Error(Error::new(e))
+    }
+}
+
+impl From<Error> for Signal {
+    fn from(e: Error) -> Self {
         Signal::Error(e)
     }
 }
@@ -242,7 +324,7 @@ impl Default for Interpreter {
         Interpreter {
             env: globals.clone(),
             depth: 0,
-            origin: Rc::new(Origin { base: PathBuf::new(), root: globals, file: String::new() }),
+            origin: Rc::new(Origin { base: PathBuf::new(), root: globals, file: String::new(), source: Vec::new() }),
             modules: HashMap::new(),
             imported: HashSet::new(),
             deps: HashMap::new(),
@@ -252,13 +334,26 @@ impl Default for Interpreter {
 
 impl Interpreter {
     /// Returns the value of the last statement if it was an expression.
-    pub fn run(&mut self, program: &[Stmt]) -> Result<Option<Value>, String> {
+    pub fn run(&mut self, program: &[Stmt]) -> Result<Option<Value>, Error> {
         match self.block(program) {
             Ok(v) => Ok(v),
             Err(Signal::Error(e)) => Err(e),
-            Err(Signal::Return(_)) => Err("'return' outside a function".into()),
-            Err(Signal::Break | Signal::Continue) => Err("'break'/'continue' outside a loop".into()),
+            Err(Signal::Return(_)) => Err(Error::new("'return' outside a function")),
+            Err(Signal::Break | Signal::Continue) => {
+                Err(Error::new("'break'/'continue' outside a loop"))
+            }
         }
+    }
+
+    /// The text that error messages quote, for code typed in the REPL.
+    pub fn set_source(&mut self, text: &str) {
+        let origin = Origin {
+            base: self.origin.base.clone(),
+            root: self.origin.root.clone(),
+            file: self.origin.file.clone(),
+            source: text.lines().map(str::to_string).collect(),
+        };
+        self.origin = Rc::new(origin);
     }
 
     /// The words after the file name on the command line.
@@ -289,25 +384,25 @@ impl Interpreter {
     }
 
     // Runs the file with `root` as its top scope
-    fn run_file(&mut self, full: &Path, root: Env) -> Result<Option<Value>, String> {
+    fn run_file(&mut self, full: &Path, root: Env) -> Result<Option<Value>, Error> {
+        let text = std::fs::read_to_string(full).map_err(|e| Error::new(e.to_string()))?;
+        let program = compile(&text).map_err(Error::new)?;
         let origin = Origin {
             base: full.parent().map(Path::to_path_buf).unwrap_or_default(),
             root: root.clone(),
             file: full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            source: text.lines().map(str::to_string).collect(),
         };
         let previous = std::mem::replace(&mut self.origin, Rc::new(origin));
         let env = std::mem::replace(&mut self.env, root);
-        let result = std::fs::read_to_string(full)
-            .map_err(|e| e.to_string())
-            .and_then(|src| compile(&src))
-            .and_then(|program| self.run(&program));
+        let result = self.run(&program);
         self.origin = previous;
         self.env = env;
         result
     }
 
     /// `import "x";` and the main file: names land in the current top scope.
-    pub fn load(&mut self, path: &Path) -> Result<Option<Value>, String> {
+    pub fn load(&mut self, path: &Path) -> Result<Option<Value>, Error> {
         let full = self.locate(path)?;
         let key = (Rc::as_ptr(&self.origin.root) as usize, full.clone());
         if !self.imported.insert(key.clone()) {
@@ -325,7 +420,7 @@ impl Interpreter {
     }
 
     // `import "x" as y;`: the file gets a top scope of its own
-    fn module(&mut self, path: &Path) -> Result<Env, String> {
+    fn module(&mut self, path: &Path) -> Result<Env, Error> {
         let full = self.locate(path)?;
         if let Some(env) = self.modules.get(&full) {
             return Ok(env.clone());
@@ -366,16 +461,25 @@ impl Interpreter {
     fn exec(&mut self, stmt: &Stmt) -> Result<Option<Value>, Signal> {
         match stmt {
             Stmt::Expr(e) => return Ok(Some(self.eval(e)?)),
-            Stmt::At(line, inner) => {
+            Stmt::At(line, col, inner) => {
                 return match self.exec(inner) {
-                    Err(Signal::Error(e)) if !e.contains(LOCATED) => {
-                        let file = &self.origin.file;
-                        let place = if file.is_empty() {
-                            format!("line {line}")
-                        } else {
-                            format!("{file}: line {line}")
-                        };
-                        Err(Signal::Error(format!("{place}: {LOCATED}{e}")))
+                    Err(Signal::Error(mut e)) => {
+                        let file = self.origin.file.clone();
+                        if e.place.is_none() {
+                            let snippet = self
+                                .origin
+                                .source
+                                .get(line.saturating_sub(1))
+                                .map(|l| l.trim_end().to_string())
+                                .unwrap_or_default();
+                            e.place = Some(Place { file, line: *line, column: *col, snippet });
+                            e.depth = self.depth;
+                        } else if self.depth < e.depth {
+                            // the error came out of a function call made on this line
+                            e.trace.push((file, *line));
+                            e.depth = self.depth;
+                        }
+                        Err(Signal::Error(e))
                     }
                     other => other,
                 };
@@ -423,19 +527,16 @@ impl Interpreter {
                 let module = self.module(Path::new(path))?;
                 self.env.declare(alias, Value::Module(module), true)?;
             }
-            // the marker must never come from user text
             Stmt::Throw(e) => {
                 let text = self.eval(e)?.to_string();
-                return Err(Signal::Error(text.replace(LOCATED, "")));
+                return Err(Error::new(text).into());
             }
             Stmt::Try(body, name, handler) => {
                 let env = Scope::child(Some(self.env.clone()));
                 match self.within(env, body) {
                     Err(Signal::Error(e)) => {
-                        // the caught message has no "line N: " prefix
-                        let message = e.split_once(LOCATED).map_or(e.as_str(), |(_, m)| m);
                         let env = Scope::child(Some(self.env.clone()));
-                        env.declare(name, Value::Str(message.to_string()), false)?;
+                        env.declare(name, error_value(&e), false)?;
                         self.within(env, handler)?;
                     }
                     other => other?,
@@ -465,15 +566,15 @@ impl Interpreter {
         Ok(None)
     }
 
-    fn call(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, String> {
+    fn call(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Signal> {
         let func = match callee {
-            Value::Builtin(name) => return builtin(name, args),
+            Value::Builtin(name) => return builtin(name, args).map_err(Signal::from),
             Value::Function(f) => f,
             Value::Method(receiver, name @ ("map" | "filter" | "forEach")) => {
                 return self.each(*receiver, name, args);
             }
-            Value::Method(receiver, name) => return method(*receiver, name, args),
-            other => return Err(format!("'{other}' is not a function")),
+            Value::Method(receiver, name) => return method(*receiver, name, args).map_err(Signal::from),
+            other => return Err(format!("'{other}' is not a function").into()),
         };
         if args.len() != func.params.len() {
             return Err(format!(
@@ -481,7 +582,8 @@ impl Interpreter {
                 func.name,
                 func.params.len(),
                 args.len()
-            ));
+            )
+            .into());
         }
         if self.depth >= MAX_DEPTH {
             return Err("maximum recursion depth exceeded".into());
@@ -502,22 +604,22 @@ impl Interpreter {
         match result {
             Ok(()) => Ok(Value::Null),
             Err(Signal::Return(v)) => Ok(v),
-            Err(Signal::Error(e)) => Err(e),
+            Err(e @ Signal::Error(_)) => Err(e),
             Err(Signal::Break | Signal::Continue) => Err("'break'/'continue' outside a loop".into()),
         }
     }
 
     // map, filter and forEach: the callback gets (item) or (item, index)
-    fn each(&mut self, receiver: Value, name: &str, args: Vec<Value>) -> Result<Value, String> {
+    fn each(&mut self, receiver: Value, name: &str, args: Vec<Value>) -> Result<Value, Signal> {
         let (Value::Array(array), [callback]) = (receiver, args.as_slice()) else {
-            return Err(format!("{name} expects one function"));
+            return Err(format!("{name} expects one function").into());
         };
         let items = array.borrow().clone(); // the callback may change the array
         // how many of (item, index) the callback takes
         let arity = match callback {
             Value::Function(f) if f.params.len() <= 2 => f.params.len(),
             Value::Builtin(_) | Value::Method(..) => 1,
-            other => return Err(format!("{name}: '{other}' is not a valid callback")),
+            other => return Err(format!("{name}: '{other}' is not a valid callback").into()),
         };
         let mut out = Vec::new();
         for (i, item) in items.into_iter().enumerate() {
@@ -533,7 +635,7 @@ impl Interpreter {
         Ok(if name == "forEach" { Value::Null } else { Value::Array(Rc::new(RefCell::new(out))) })
     }
 
-    fn eval(&mut self, expr: &Expr) -> Result<Value, String> {
+    fn eval(&mut self, expr: &Expr) -> Result<Value, Signal> {
         use Value::{Bool, Number, Str};
         Ok(match expr {
             Expr::Number(n) => Number(*n),
@@ -601,7 +703,7 @@ impl Interpreter {
                     });
                     match found {
                         Some((_, m)) => Value::Method(Box::new(v), m),
-                        None => return Err(format!("{v} has no property '{name}'")),
+                        None => return Err(format!("{v} has no property '{name}'").into()),
                     }
                 }
             },
@@ -641,7 +743,7 @@ impl Interpreter {
             Expr::Unary(op, e) => match (*op, self.eval(e)?) {
                 ("!", v) => Bool(!truthy(&v)),
                 ("-", Number(n)) => Number(-n),
-                (op, v) => return Err(format!("cannot apply '{op}' to {v}")),
+                (op, v) => return Err(format!("cannot apply '{op}' to {v}").into()),
             },
             Expr::Binary(l, op @ ("&&" | "||"), r) => {
                 let left = self.eval(l)?;
@@ -917,7 +1019,7 @@ mod tests {
     use crate::{lexer::lex, parser::parse};
 
     fn run(src: &str) -> Result<Option<Value>, String> {
-        Interpreter::default().run(&parse(&lex(src)?)?)
+        Interpreter::default().run(&parse(&lex(src)?)?).map_err(|e| e.to_string())
     }
 
     fn number(src: &str) -> f64 {
@@ -947,9 +1049,9 @@ mod tests {
         let src = "let a = []; for (let i = 0; i < 4; i += 1) a.push(i); a[0] += 10; a[0] + a[3] + a.length;";
         assert_eq!(number(src), 17.0);
         assert!(run("[1][1];").is_err());
-        let (t, l) = crate::lexer::lex_lines("let a = 1;\nb;").unwrap();
-        let program = crate::parser::parse_lines(&t, &l).unwrap();
-        assert!(Interpreter::default().run(&program).unwrap_err().starts_with("line 2:"));
+        let program = crate::parser::compile("let a = 1;\nb;").unwrap();
+        let place = Interpreter::default().run(&program).unwrap_err().place.unwrap();
+        assert_eq!((place.line, place.column), (2, 1));
     }
 
     #[test]
@@ -978,7 +1080,7 @@ mod tests {
 
     #[test]
     fn try_catch() {
-        let src = "let m = \"\"; try { throw \"boom\"; } catch (e) { m = e; } m;";
+        let src = "let m = \"\"; try { throw \"boom\"; } catch (e) { m = e.message; } m;";
         assert_eq!(run(src).unwrap(), Some(Value::Str("boom".into())));
         let src = "function f() { try { return num(\"x\"); } catch (e) { return 7; } } f();";
         assert_eq!(number(src), 7.0);
@@ -1048,7 +1150,7 @@ mod tests {
         // used to panic with BorrowError
         assert_eq!(string("let m = \"\"; let a = []; try { a[a] = 1; } catch (e) { m = \"caught\"; } m;"), "caught");
         assert_eq!(string("let x = 1; x += (x = 5); let a = [1]; a[0] += (a[0] = 5); x * 10 + a[0];"), "66");
-        assert_eq!(string("let m = \"\"; try { throw \"line 7: contoh\"; } catch (e) { m = e; } m;"), "line 7: contoh");
+        assert_eq!(string("let m = \"\"; try { throw \"line 7: contoh\"; } catch (e) { m = e.message; } m;"), "line 7: contoh");
         assert!(run("[].map(42);").is_err());
         assert_eq!(string("let n = 0; [1, 2].forEach(() => n++); n;"), "2");
     }
@@ -1068,9 +1170,25 @@ mod tests {
         let mut it = Interpreter::default();
         for _ in 0..2 {
             let e = it.load(&dir.join("main")).unwrap_err();
-            assert!(e.contains("boom") && !e.contains("already"), "{e}");
+            assert!(e.message.contains("boom") && !e.message.contains("already"), "{e}");
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn errors_know_their_place_and_callers() {
+        let src = "function f() {\n  missing;\n}\nf();";
+        let mut it = Interpreter::default();
+        it.set_source(src);
+        let e = it.run(&crate::parser::compile(src).unwrap()).unwrap_err();
+        let place = e.place.as_ref().unwrap();
+        assert_eq!((place.line, place.column), (2, 3));
+        assert_eq!(place.snippet, "  missing;");
+        assert_eq!(e.trace, vec![(String::new(), 4)]);
+        assert_eq!(
+            e.to_string(),
+            "'missing' is not defined\n --> <input>:2:3\n  |\n2 |   missing;\n  |   ^\n  = called from <input>:4"
+        );
     }
 
     #[test]

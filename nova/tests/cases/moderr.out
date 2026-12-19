@@ -1,1 +1,6 @@
-error: bad.nova: line 2: 'missing' is not defined
+error: 'missing' is not defined
+ --> bad.nova:2:3
+  |
+2 |   return missing;
+  |   ^
+  = called from moderr.nova:2

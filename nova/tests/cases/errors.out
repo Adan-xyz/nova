@@ -2,4 +2,8 @@ boom
 'missing' is not defined
 index 5 out of range (length 1)
 cannot assign to const 'c'
-error: errors.nova: line 7: 'nope' is not defined
+error: 'nope' is not defined
+ --> errors.nova:7:1
+  |
+7 | print(nope);
+  | ^
