@@ -1,0 +1,9 @@
+const token = readFile("token.txt").trim();
+const channelId = "";
+
+const res = http.post(
+  `https://discord.com/api/v10/channels/${channelId}/messages`,
+  {content: "Halo dari Nova!"},
+  {Authorization: `Bot ${token}`, "User-Agent": "DiscordBot (https://github.com/USER/REPO, 0.1)"}
+);
+print(res.status, res.body);

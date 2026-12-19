@@ -1,3 +1,4 @@
 import "sapa" as s;
+import "bot";
 
 s.sapa("Moona");

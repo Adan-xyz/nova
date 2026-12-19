@@ -76,7 +76,7 @@ math = { path = "../math" }
 - Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`, `now()` (milidetik), `args`
 - `Math`: `floor`, `ceil`, `round`, `abs`, `sqrt`, `pow`, `min`, `max`, `random`, `PI`
 - `JSON.parse(teks)`, `JSON.stringify(nilai)`
-- `http.get(url)`, `http.post(url, isi, contentType)`: hasilnya `{status, body}`; butuh program `curl`. Object dan array pada `isi` dikirim sebagai JSON.
+- `http.get(url, headers?)`, `http.post(url, isi, contentType?, headers?)`: hasilnya `{status, body}`; butuh program `curl`. Object dan array pada `isi` dikirim sebagai JSON. `headers` berupa object, misalnya `{Authorization: "Bot ..."}`; header dikirim lewat stdin, jadi tidak terlihat di daftar proses.
 - Array: `length`, `push`, `pop`, `splice(awal, jumlah)`, `join`, `includes`, `indexOf`, `map`, `filter`, `forEach`
 - String: `length`, `split`, `trim`, `includes`, `toUpperCase`, `toLowerCase`
 

@@ -902,23 +902,75 @@ fn post_body(body: &Value) -> Result<String, String> {
     }
 }
 
+fn post(url: &str, body: &Value, kind: &str, headers: &[(String, String)]) -> Result<Value, String> {
+    request(url, Some((&post_body(body)?, kind)), headers)
+}
+
+// `{Authorization: "Bot abc"}` as a list, checking that nothing can break the request
+fn headers_from(value: &Value) -> Result<Vec<(String, String)>, String> {
+    let Value::Object(props) = value else {
+        return Err("headers must be an object".into());
+    };
+    let mut out = Vec::new();
+    for (name, value) in props.borrow().iter() {
+        let text = match value {
+            Value::Str(s) => s.clone(),
+            Value::Number(_) | Value::Bool(_) => value.to_string(),
+            other => return Err(format!("header '{name}': '{other}' is not text")),
+        };
+        let bad_name = name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if bad_name || text.contains(['\r', '\n', '\0']) {
+            return Err(format!("header '{name}' is not valid"));
+        }
+        out.push((name.clone(), text));
+    }
+    Ok(out)
+}
+
+// A line of curl's config format. Headers go in through stdin, not the
+// command line, so a token is not visible in the process list.
+fn header_line(config: &mut String, name: &str, value: &str) {
+    let text = format!("{name}: {value}").replace('\\', "\\\\").replace('"', "\\\"");
+    config.push_str(&format!("header = \"{text}\"\n"));
+}
+
 // Uses the `curl` program, so the interpreter needs no crates.
 // body: (text, content type) turns the request into a POST
-fn request(url: &str, body: Option<(&str, &str)>) -> Result<Value, String> {
+fn request(url: &str, body: Option<(&str, &str)>, headers: &[(String, String)]) -> Result<Value, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut config = String::new();
+    let own_type = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    if let (Some((_, kind)), false) = (body, own_type) {
+        header_line(&mut config, "Content-Type", kind);
+    }
+    for (name, value) in headers {
+        header_line(&mut config, name, value);
+    }
     let mut curl = std::process::Command::new("curl");
     curl.args(["--silent", "--show-error", "--location", "--globoff", "--max-time", "30"])
         // web addresses only: no file:// or other protocols, also after redirects
         .args(["--proto", "=http,https", "--proto-redir", "=http,https"])
-        .args(["--write-out", "\n%{http_code}"]);
-    if let Some((text, kind)) = body {
+        .args(["--write-out", "\n%{http_code}", "--config", "-"]);
+    if let Some((text, _)) = body {
         // --data-raw never treats a leading '@' as a file name
-        curl.arg("--header").arg(format!("Content-Type: {kind}")).arg("--data-raw").arg(text);
+        curl.arg("--data-raw").arg(text);
     }
-    let out = curl
+    let mut child = curl
         .arg("--url")
         .arg(url)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("http: cannot run curl: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("http: cannot talk to curl")?
+        .write_all(config.as_bytes())
+        .map_err(|e| format!("http: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("http: {e}"))?;
     if !out.status.success() {
         return Err(format!("http: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -959,14 +1011,21 @@ fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
             _ => Err("writeFile expects (path, content)".into()),
         },
         "httpGet" => match args.as_slice() {
-            [Value::Str(url)] => request(url, None),
-            _ => Err("http.get expects (url)".into()),
+            [Value::Str(url)] => request(url, None, &[]),
+            [Value::Str(url), headers @ Value::Object(_)] => request(url, None, &headers_from(headers)?),
+            _ => Err("http.get expects (url, headers?)".into()),
         },
         // objects and arrays are sent as JSON
         "httpPost" => match args.as_slice() {
-            [Value::Str(url), body] => request(url, Some((&post_body(body)?, "application/json"))),
-            [Value::Str(url), body, Value::Str(kind)] => request(url, Some((&post_body(body)?, kind))),
-            _ => Err("http.post expects (url, body, contentType)".into()),
+            [Value::Str(url), body] => post(url, body, "application/json", &[]),
+            [Value::Str(url), body, Value::Str(kind)] => post(url, body, kind, &[]),
+            [Value::Str(url), body, headers @ Value::Object(_)] => {
+                post(url, body, "application/json", &headers_from(headers)?)
+            }
+            [Value::Str(url), body, Value::Str(kind), headers @ Value::Object(_)] => {
+                post(url, body, kind, &headers_from(headers)?)
+            }
+            _ => Err("http.post expects (url, body, contentType?, headers?)".into()),
         },
         "jsonParse" => match args.as_slice() {
             [Value::Str(text)] => crate::json::parse(text),
@@ -1159,6 +1218,10 @@ mod tests {
     fn http_only_speaks_http() {
         assert!(run("http.get(\"file:///etc/hosts\");").is_err());
         assert!(run("http.get(1);").is_err());
+        // rejected before anything is sent
+        assert!(run("http.get(\"https://example.com\", {A: \"x\\ny\"});").is_err());
+        assert!(run("http.get(\"https://example.com\", {\"bad name\": \"x\"});").is_err());
+        assert!(run("http.get(\"https://example.com\", 5);").is_err());
     }
 
     #[test]
