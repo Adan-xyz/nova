@@ -11,7 +11,10 @@ pub fn stringify(value: &Value) -> Result<String, String> {
 }
 
 fn skipped(v: &Value) -> bool {
-    matches!(v, Value::Function(_) | Value::Builtin(_) | Value::Method(..) | Value::Module(_))
+    matches!(
+        v,
+        Value::Function(_) | Value::Builtin(_) | Value::Method(..) | Value::Module(_) | Value::Class(_) | Value::Bound(_)
+    )
 }
 
 fn write(value: &Value, out: &mut String, depth: usize) -> Result<(), String> {
@@ -32,6 +35,7 @@ fn write(value: &Value, out: &mut String, depth: usize) -> Result<(), String> {
             }
             out.push(']');
         }
+        Value::Instance(instance) => write(&Value::Object(instance.props()), out, depth + 1)?,
         Value::Object(props) => {
             out.push('{');
             let props = props.borrow();

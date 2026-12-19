@@ -72,6 +72,7 @@ math = { path = "../math" }
 - Operator: aritmetika, perbandingan, logika, `+=` `-=` `*=` `/=`, `++` `--`, ternary `?:`
 - Kontrol: `if`/`else`, `while`, `for`, `break`, `continue`
 - Fungsi: rekursi, closure, fungsi anonim, `=>`
+- Class: `class`, `constructor`, method, `static`, `extends`, `super(...)`, `super.metode()`, `new`, `instanceof`
 - Error: `throw`, `try`/`catch`; error yang tidak ditangkap menampilkan file, baris, kolom, kutipan kode, dan dari mana fungsinya dipanggil
 - Bawaan: `print`, `input`, `num`, `readFile`, `writeFile`, `now()` (milidetik), `args`
 - `Math`: `floor`, `ceil`, `round`, `abs`, `sqrt`, `pow`, `min`, `max`, `random`, `PI`
@@ -87,6 +88,9 @@ math = { path = "../math" }
 - `catch (e)` menerima object `{message, file, line, column}`, bukan string yang di-`throw`; `finally` belum ada.
 - Callback fungsi bawaan hanya menerima satu argumen, jadi `[1].map(Math.pow)` gagal; tulis `n => Math.pow(n, 2)`.
 - Kedalaman rekursi dibatasi (500); lebih dari itu menghasilkan error yang bisa ditangkap.
+
+- Method terikat ke objeknya: `let f = obj.metode; f()` tetap memakai `this` yang sama (di JavaScript `this` hilang).
+- Class belum punya field, getter/setter, atau anggota privat; properti dibuat lewat `this.x = ...` di constructor.
 
 ## Batasan yang diketahui
 

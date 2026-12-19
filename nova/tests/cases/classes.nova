@@ -1,0 +1,27 @@
+class Animal {
+  constructor(name) { this.name = name; }
+  speak() { return `${this.name} makes a sound`; }
+  static create(name) { return new Animal(name); }
+}
+
+class Dog extends Animal {
+  constructor(name) {
+    super(name);
+    this.tricks = [];
+  }
+  speak() { return super.speak() + " (woof)"; }
+  learn(trick) {
+    this.tricks.push(trick);
+    return this;
+  }
+}
+
+let d = new Dog("Rex");
+print(d.speak());
+d.learn("sit").learn("roll");
+print(d.tricks);
+print(d instanceof Dog, d instanceof Animal, Animal.create("x") instanceof Dog);
+print(d);
+print(JSON.stringify(d));
+let f = d.speak;
+print(f());

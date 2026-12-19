@@ -3,7 +3,7 @@ pub enum Token {
     Number(f64),
     Str(String),
     Ident(String),
-    Let, Const, Try, Catch, Throw, Import, Break, Continue, Function, Return, If, Else, While, For, True, False, Null,
+    Let, Const, Class, Extends, New, Super, Try, Catch, Throw, Import, Break, Continue, Function, Return, If, Else, While, For, True, False, Null,
     Op(&'static str),
     Eof,
 }
@@ -84,7 +84,7 @@ pub fn lex_positions(src: &str) -> Result<(Vec<Token>, Vec<usize>, Vec<usize>), 
             while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') { i += 1; }
             let word: String = c[start..i].iter().collect();
             out.push(match word.as_str() {
-                "let" => Token::Let, "try" => Token::Try, "catch" => Token::Catch, "throw" => Token::Throw, "import" => Token::Import, "break" => Token::Break, "continue" => Token::Continue, "const" => Token::Const, "function" => Token::Function,
+                "let" => Token::Let, "class" => Token::Class, "extends" => Token::Extends, "new" => Token::New, "super" => Token::Super, "instanceof" => Token::Op("instanceof"), "try" => Token::Try, "catch" => Token::Catch, "throw" => Token::Throw, "import" => Token::Import, "break" => Token::Break, "continue" => Token::Continue, "const" => Token::Const, "function" => Token::Function,
                 "return" => Token::Return, "if" => Token::If, "else" => Token::Else,
                 "while" => Token::While, "for" => Token::For, "true" => Token::True,
                 "false" => Token::False, "null" => Token::Null,

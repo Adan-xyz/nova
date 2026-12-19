@@ -1,0 +1,6 @@
+Rex makes a sound (woof)
+[sit, roll]
+true true false
+Dog {name: Rex, tricks: [sit, roll]}
+{"name":"Rex","tricks":["sit","roll"]}
+Rex makes a sound (woof)

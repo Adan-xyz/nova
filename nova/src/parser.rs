@@ -17,6 +17,9 @@ pub enum Expr {
     // target, index, operator for += / -=, value
     SetIndex(Box<Expr>, Box<Expr>, Option<&'static str>, Box<Expr>),
     Member(Box<Expr>, String),
+    New(Box<Expr>, Vec<Expr>),
+    SuperCall(Vec<Expr>),
+    SuperMember(String),
     Object(Vec<(String, Expr)>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     // anonymous function or arrow: parameters, body
@@ -26,7 +29,16 @@ pub enum Expr {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct MethodDef {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Rc<Vec<Stmt>>,
+    pub is_static: bool,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Stmt {
+    Class { name: String, parent: Option<Expr>, methods: Vec<MethodDef> },
     Let { name: String, value: Expr, constant: bool },
     Expr(Expr),
     Block(Vec<Stmt>),
@@ -70,7 +82,7 @@ fn precedence(op: &str) -> Option<u8> {
         "||" => 1,
         "&&" => 2,
         "==" | "!=" | "===" | "!==" => 3,
-        "<" | ">" | "<=" | ">=" => 4,
+        "<" | ">" | "<=" | ">=" | "instanceof" => 4,
         "+" | "-" => 5,
         "*" | "/" | "%" => 6,
         _ => return None,
@@ -101,6 +113,15 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         found
+    }
+
+    // `a.b.c`, as written after `new` or `extends`
+    fn path(&mut self) -> Result<Expr, String> {
+        let mut e = Expr::Var(self.name()?);
+        while self.eat(".") {
+            e = Expr::Member(Box::new(e), self.name()?);
+        }
+        Ok(e)
     }
 
     fn name(&mut self) -> Result<String, String> {
@@ -170,6 +191,38 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Block(self.block()?));
         }
         let stmt = match self.peek() {
+            Token::Class => {
+                self.pos += 1;
+                let name = self.name()?;
+                let parent = if *self.peek() == Token::Extends {
+                    self.pos += 1;
+                    Some(self.path()?)
+                } else {
+                    None
+                };
+                self.expect("{")?;
+                let mut methods = Vec::new();
+                loop {
+                    while self.eat(";") {}
+                    if self.eat("}") {
+                        break;
+                    }
+                    // `static` is only special before a method name
+                    let is_static = matches!(self.peek(), Token::Ident(w) if w == "static")
+                        && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(_)));
+                    if is_static {
+                        self.pos += 1;
+                    }
+                    let name = self.name()?;
+                    self.expect("(")?;
+                    let params = self.list(")", Self::name)?;
+                    self.expect("{")?;
+                    self.functions += 1;
+                    let body = Rc::new(self.block()?);
+                    methods.push(MethodDef { name, params, body, is_static });
+                }
+                return Ok(Stmt::Class { name, parent, methods });
+            }
             Token::Function => {
                 self.pos += 1;
                 self.functions += 1;
@@ -393,6 +446,19 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> Result<Expr, String> {
         Ok(match self.next() {
+            Token::New => {
+                let callee = self.path()?;
+                self.expect("(")?;
+                Expr::New(Box::new(callee), self.list(")", Self::expression)?)
+            }
+            Token::Super => {
+                if self.eat("(") {
+                    Expr::SuperCall(self.list(")", Self::expression)?)
+                } else {
+                    self.expect(".")?;
+                    Expr::SuperMember(self.name()?)
+                }
+            }
             Token::Function => {
                 self.functions += 1;
                 self.expect("(")?;

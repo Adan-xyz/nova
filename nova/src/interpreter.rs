@@ -21,6 +21,9 @@ pub enum Value {
     Function(Rc<Function>),
     Array(Array),
     Module(Env),
+    Class(Rc<Class>),
+    Instance(Rc<Instance>),
+    Bound(Rc<Bound>),
     // a method bound to its receiver
     Method(Box<Value>, &'static str),
 }
@@ -37,6 +40,34 @@ pub struct Origin {
     file: String,
     // the lines of that file, for error messages
     source: Vec<String>,
+}
+
+pub struct Class {
+    name: String,
+    parent: Option<Rc<Class>>,
+    constructor: Option<Rc<Function>>,
+    methods: Vec<(String, Rc<Function>)>,
+    // static methods, as plain functions
+    statics: Object,
+}
+
+pub struct Instance {
+    class: Rc<Class>,
+    props: Object,
+}
+
+impl Instance {
+    pub fn props(&self) -> Object {
+        self.props.clone()
+    }
+}
+
+// A method together with the object it was read from. `home` is the class
+// that defines it, which is where `super` starts looking.
+pub struct Bound {
+    func: Rc<Function>,
+    this: Option<Value>,
+    home: Option<Rc<Class>>,
 }
 
 pub struct Function {
@@ -60,6 +91,8 @@ impl PartialEq for Value {
             (Function(a), Function(b)) => Rc::ptr_eq(a, b),
             (Array(a), Array(b)) => Rc::ptr_eq(a, b),
             (Module(a), Module(b)) => Rc::ptr_eq(a, b),
+            (Class(a), Class(b)) => Rc::ptr_eq(a, b),
+            (Instance(a), Instance(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -70,6 +103,13 @@ impl Value {
     fn show(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
         match self {
             Value::Module(_) => write!(f, "[module]"),
+            Value::Class(c) => write!(f, "[class {}]", c.name),
+            Value::Bound(b) => write!(f, "[function {}]", b.func.name),
+            Value::Instance(_) if depth > 5 => write!(f, "[...]"),
+            Value::Instance(i) => {
+                write!(f, "{} ", i.class.name)?;
+                Value::Object(i.props.clone()).show(f, depth)
+            }
             Value::Array(_) if depth > 5 => write!(f, "[...]"),
             Value::Array(items) => {
                 write!(f, "[")?;
@@ -123,7 +163,8 @@ fn truthy(v: &Value) -> bool {
         Value::Str(s) => !s.is_empty(),
         Value::Bool(b) => *b,
         Value::Null => false,
-        Value::Builtin(_) | Value::Object(_) | Value::Function(_) | Value::Array(_) | Value::Method(..) | Value::Module(_) => true,
+        Value::Builtin(_) | Value::Object(_) | Value::Function(_) | Value::Array(_) | Value::Method(..) | Value::Module(_)
+        | Value::Class(_) | Value::Instance(_) | Value::Bound(_) => true,
     }
 }
 
@@ -184,7 +225,7 @@ fn locate_error(path: &Path, e: Error) -> Error {
 fn declares(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::At(_, _, inner) => declares(inner),
-        Stmt::Let { .. } | Stmt::Function { .. } | Stmt::Import(_, Some(_)) => true,
+        Stmt::Let { .. } | Stmt::Function { .. } | Stmt::Class { .. } | Stmt::Import(_, Some(_)) => true,
         _ => false,
     }
 }
@@ -498,6 +539,36 @@ impl Interpreter {
                 };
                 self.env.declare(name, Value::Function(Rc::new(func)), false)?;
             }
+            Stmt::Class { name, parent, methods } => {
+                let parent = match parent {
+                    Some(e) => match self.eval(e)? {
+                        Value::Class(c) => Some(c),
+                        other => return Err(format!("'{other}' is not a class").into()),
+                    },
+                    None => None,
+                };
+                let mut constructor = None;
+                let mut instance_methods = Vec::new();
+                let statics = Object::default();
+                for m in methods {
+                    let func = Rc::new(Function {
+                        origin: self.origin.clone(),
+                        name: m.name.clone(),
+                        params: m.params.clone(),
+                        body: m.body.clone(),
+                        env: self.env.clone(),
+                    });
+                    if m.is_static {
+                        statics.borrow_mut().push((m.name.clone(), Value::Function(func)));
+                    } else if m.name == "constructor" {
+                        constructor = Some(func);
+                    } else {
+                        instance_methods.push((m.name.clone(), func));
+                    }
+                }
+                let class = Class { name: name.clone(), parent, constructor, methods: instance_methods, statics };
+                self.env.declare(name, Value::Class(Rc::new(class)), false)?;
+            }
             Stmt::Return(e) => {
                 let v = match e {
                     Some(e) => self.eval(e)?,
@@ -567,15 +638,46 @@ impl Interpreter {
     }
 
     fn call(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Signal> {
-        let func = match callee {
-            Value::Builtin(name) => return builtin(name, args).map_err(Signal::from),
-            Value::Function(f) => f,
+        match callee {
+            Value::Builtin(name) => builtin(name, args).map_err(Signal::from),
+            Value::Function(f) => self.call_function(f, args, None, None),
+            Value::Bound(b) => self.call_function(b.func.clone(), args, b.this.clone(), b.home.clone()),
+            Value::Class(c) => Err(format!("class '{}' must be called with 'new'", c.name).into()),
             Value::Method(receiver, name @ ("map" | "filter" | "forEach")) => {
-                return self.each(*receiver, name, args);
+                self.each(*receiver, name, args)
             }
-            Value::Method(receiver, name) => return method(*receiver, name, args).map_err(Signal::from),
-            other => return Err(format!("'{other}' is not a function").into()),
-        };
+            Value::Method(receiver, name) => method(*receiver, name, args).map_err(Signal::from),
+            other => Err(format!("'{other}' is not a function").into()),
+        }
+    }
+
+    // `new Class(args)`
+    fn construct(&mut self, class: Rc<Class>, args: Vec<Value>) -> Result<Value, Signal> {
+        let this = Value::Instance(Rc::new(Instance { class: class.clone(), props: Object::default() }));
+        self.run_constructor(&class, &this, args)?;
+        Ok(this)
+    }
+
+    // Runs the nearest constructor from `class` upwards, if there is one
+    fn run_constructor(&mut self, class: &Rc<Class>, this: &Value, args: Vec<Value>) -> Result<(), Signal> {
+        let mut current = Some(class.clone());
+        while let Some(c) = current {
+            if let Some(ctor) = &c.constructor {
+                self.call_function(ctor.clone(), args, Some(this.clone()), Some(c.clone()))?;
+                return Ok(());
+            }
+            current = c.parent.clone();
+        }
+        Ok(())
+    }
+
+    fn call_function(
+        &mut self,
+        func: Rc<Function>,
+        args: Vec<Value>,
+        this: Option<Value>,
+        home: Option<Rc<Class>>,
+    ) -> Result<Value, Signal> {
         if args.len() != func.params.len() {
             return Err(format!(
                 "{} expects {} argument(s), got {}",
@@ -589,6 +691,12 @@ impl Interpreter {
             return Err("maximum recursion depth exceeded".into());
         }
         let env = Scope::child(Some(func.env.clone()));
+        if let Some(this) = this {
+            env.declare("this", this, true)?;
+        }
+        if let Some(parent) = home.and_then(|h| h.parent.clone()) {
+            env.declare("super", Value::Class(parent), true)?;
+        }
         for (p, a) in func.params.iter().zip(args) {
             env.declare(p, a, false)?;
         }
@@ -633,6 +741,14 @@ impl Interpreter {
             }
         }
         Ok(if name == "forEach" { Value::Null } else { Value::Array(Rc::new(RefCell::new(out))) })
+    }
+
+    // inside a method of a class that extends another
+    fn super_and_this(&self) -> Result<(Rc<Class>, Value), Signal> {
+        match (self.env.get("super"), self.env.get("this")) {
+            (Some(Value::Class(parent)), Some(this)) => Ok((parent, this)),
+            _ => Err("'super' is only valid inside a class that extends another".into()),
+        }
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<Value, Signal> {
@@ -691,6 +807,8 @@ impl Interpreter {
                 (Value::Array(a), "length") => Number(a.borrow().len() as f64),
                 (Str(s), "length") => Number(s.chars().count() as f64),
                 (v @ Value::Object(_), name) => get(&v, &Str(name.into()))?,
+                (Value::Instance(i), name) => instance_member(&i, name),
+                (Value::Class(c), name) => class_member(&c, name),
                 (Value::Module(env), name) => env
                     .vars
                     .borrow()
@@ -740,6 +858,32 @@ impl Interpreter {
                 body: body.clone(),
                 env: self.env.clone(),
             })),
+            Expr::New(callee, args) => {
+                let class = match self.eval(callee)? {
+                    Value::Class(c) => c,
+                    other => return Err(format!("'{other}' is not a class").into()),
+                };
+                let mut values = Vec::new();
+                for a in args {
+                    values.push(self.eval(a)?);
+                }
+                self.construct(class, values)?
+            }
+            Expr::SuperCall(args) => {
+                let (parent, this) = self.super_and_this()?;
+                let mut values = Vec::new();
+                for a in args {
+                    values.push(self.eval(a)?);
+                }
+                self.run_constructor(&parent, &this, values)?;
+                Value::Null
+            }
+            Expr::SuperMember(name) => {
+                let (parent, this) = self.super_and_this()?;
+                let (func, owner) =
+                    find_method(&parent, name).ok_or_else(|| format!("super has no method '{name}'"))?;
+                Value::Bound(Rc::new(Bound { func, this: Some(this), home: Some(owner) }))
+            }
             Expr::Unary(op, e) => match (*op, self.eval(e)?) {
                 ("!", v) => Bool(!truthy(&v)),
                 ("-", Number(n)) => Number(-n),
@@ -772,6 +916,72 @@ fn position(key: &Value, len: usize) -> Result<usize, String> {
     }
 }
 
+// The nearest method called `name`, and the class that defines it
+fn find_method(class: &Rc<Class>, name: &str) -> Option<(Rc<Function>, Rc<Class>)> {
+    let mut current = Some(class.clone());
+    while let Some(c) = current {
+        if let Some((_, f)) = c.methods.iter().find(|(n, _)| n == name) {
+            return Some((f.clone(), c.clone()));
+        }
+        current = c.parent.clone();
+    }
+    None
+}
+
+fn is_subclass(class: &Rc<Class>, target: &Rc<Class>) -> bool {
+    let mut current = Some(class.clone());
+    while let Some(c) = current {
+        if Rc::ptr_eq(&c, target) {
+            return true;
+        }
+        current = c.parent.clone();
+    }
+    false
+}
+
+// A property of the object, else a method of its class (bound to the object)
+fn instance_member(instance: &Rc<Instance>, name: &str) -> Value {
+    if let Some((_, v)) = instance.props.borrow().iter().find(|(k, _)| k == name) {
+        return v.clone();
+    }
+    match find_method(&instance.class, name) {
+        Some((func, owner)) => Value::Bound(Rc::new(Bound {
+            func,
+            this: Some(Value::Instance(instance.clone())),
+            home: Some(owner),
+        })),
+        None => Value::Null,
+    }
+}
+
+// Static methods of the class or of a parent class
+fn class_member(class: &Rc<Class>, name: &str) -> Value {
+    let mut current = Some(class.clone());
+    while let Some(c) = current {
+        let found = c.statics.borrow().iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        if let Some(value) = found {
+            return match value {
+                Value::Function(func) => Value::Bound(Rc::new(Bound {
+                    func,
+                    this: Some(Value::Class(class.clone())),
+                    home: None,
+                })),
+                other => other,
+            };
+        }
+        current = c.parent.clone();
+    }
+    Value::Null
+}
+
+fn put(props: &Object, key: &str, value: Value) {
+    let mut props = props.borrow_mut();
+    match props.iter_mut().find(|(name, _)| name == key) {
+        Some(slot) => slot.1 = value,
+        None => props.push((key.to_string(), value)),
+    }
+}
+
 fn get(target: &Value, key: &Value) -> Result<Value, String> {
     match (target, key) {
         (Value::Array(a), _) => {
@@ -784,6 +994,7 @@ fn get(target: &Value, key: &Value) -> Result<Value, String> {
             .iter()
             .find(|(name, _)| name == k)
             .map_or(Value::Null, |(_, v)| v.clone())),
+        (Value::Instance(i), Value::Str(k)) => Ok(instance_member(i, k)),
         _ => Err(format!("cannot index {target} with {key}")),
     }
 }
@@ -795,13 +1006,8 @@ fn set(target: &Value, key: &Value, value: Value) -> Result<(), String> {
             let i = position(key, len)?;
             a.borrow_mut()[i] = value;
         }
-        (Value::Object(o), Value::Str(k)) => {
-            let mut o = o.borrow_mut();
-            match o.iter_mut().find(|(name, _)| name == k) {
-                Some(slot) => slot.1 = value,
-                None => o.push((k.clone(), value)),
-            }
-        }
+        (Value::Object(o), Value::Str(k)) => put(o, k, value),
+        (Value::Instance(i), Value::Str(k)) => put(&i.props, k, value),
         _ => return Err(format!("cannot index {target} with {key}")),
     }
     Ok(())
@@ -1053,6 +1259,8 @@ fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
     Ok(match (op, a, b) {
                 ("==" | "===", a, b) => Bool(a == b),
                 ("!=" | "!==", a, b) => Bool(a != b),
+                ("instanceof", Value::Instance(i), Value::Class(c)) => Bool(is_subclass(&i.class, &c)),
+                ("instanceof", _, Value::Class(_)) => Bool(false),
                 ("+", Str(a), b) => Str(format!("{a}{b}")),
                 ("+", a, Str(b)) => Str(format!("{a}{b}")),
                 ("+", Number(a), Number(b)) => Number(a + b),
@@ -1252,6 +1460,27 @@ mod tests {
             e.to_string(),
             "'missing' is not defined\n --> <input>:2:3\n  |\n2 |   missing;\n  |   ^\n  = called from <input>:4"
         );
+    }
+
+    #[test]
+    fn classes() {
+        let base = "class Animal {
+            constructor(name) { this.name = name; }
+            speak() { return this.name + \" makes a sound\"; }
+            static create(name) { return new Animal(name); }
+        }
+        class Dog extends Animal {
+            constructor(name) { super(name); this.tricks = 0; }
+            speak() { return super.speak() + \" (woof)\"; }
+        }
+        let d = new Dog(\"Rex\");";
+        assert_eq!(string(&format!("{base} d.speak();")), "Rex makes a sound (woof)");
+        assert_eq!(string(&format!("{base} Animal.create(\"A\").name;")), "A");
+        assert_eq!(string(&format!("{base} (d instanceof Animal) + \",\" + (Animal.create(\"x\") instanceof Dog);")), "true,false");
+        assert_eq!(string(&format!("{base} d;")), "Dog {name: Rex, tricks: 0}");
+        assert!(run("class A {} A();").is_err());
+        assert!(run("class B extends 5 {}").is_err());
+        assert!(run("class C { m() { return super.x(); } } new C().m();").is_err());
     }
 
     #[test]
